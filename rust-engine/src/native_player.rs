@@ -1,0 +1,3224 @@
+//! Pure-Rust Native Windows Media Foundation + Shared D3D11VA + WASAPI Stream Player.
+//! Zero `libmpv-2.dll`, zero FFmpeg, zero ANGLE/libplacebo/shaderc/LuaJIT!
+//! Uses a single shared ID3D11Device across all concurrent streams for minimal RAM & CPU.
+
+use super::ts_demux::{DemuxPacket, TsDemuxer, VideoCodec};
+use super::twitch::StreamPipe;
+use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::core::{Interface, GUID};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
+#[cfg(not(test))]
+use windows::Win32::Foundation::DXGI_STATUS_OCCLUDED;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
+    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_FILTER_BRIGHTNESS, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+#[cfg(not(test))]
+use windows::Win32::Graphics::Dxgi::DXGI_PRESENT_TEST;
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, FillRect, GetDC, ReleaseDC, SetStretchBltMode, StretchDIBits,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, SRCCOPY,
+};
+use windows::Win32::Media::Audio::{
+    eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    WAVEFORMATEX,
+};
+use windows::Win32::Media::MediaFoundation::{
+    IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
+    IMFTransform, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFStartup, MFAudioFormat_AAC, MFAudioFormat_Float, MFMediaType_Audio,
+    MFMediaType_Video, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFSTARTUP_NOSOCKET, MF_E_NOTACCEPTING,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
+    MF_MT_USER_DATA, MF_VERSION,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+#[cfg(not(test))]
+use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, IsIconic, IsWindowVisible, GA_ROOT};
+
+// Standard built-in Windows Media Foundation decoder CLSIDs (msmpeg2vdec.dll & msmpeg2adec.dll)
+const CLSID_CMS_H264_DECODER_MFT: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
+const CLSID_CMS_AAC_DEC_MFT: GUID = GUID::from_u128(0x32d186a7_218f_4c75_8876_dd77273a8999);
+
+/// Single process-wide shared D3D11 Device + DXGI Device Manager (shared across ALL streams!).
+struct SharedGpu {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    dxgi_factory: IDXGIFactory2,
+    dxgi_manager: IMFDXGIDeviceManager,
+    /// Serializes immediate video_context state + VideoProcessorBlt across concurrent streams.
+    blt_lock: Mutex<()>,
+}
+
+unsafe impl Send for SharedGpu {}
+unsafe impl Sync for SharedGpu {}
+
+static MF_READY: OnceLock<Result<(), String>> = OnceLock::new();
+static SHARED_GPU: OnceLock<Result<SharedGpu, String>> = OnceLock::new();
+static ACTIVE_NATIVE_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+fn ensure_mf_started() -> Result<(), String> {
+    let res = MF_READY.get_or_init(|| unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup: {e}"))
+    });
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+fn shared_gpu() -> Result<&'static SharedGpu, String> {
+    ensure_mf_started()?;
+    let res = SHARED_GPU.get_or_init(|| unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let feature_levels = [
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        ];
+        let mut device = None;
+        let mut context = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&feature_levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+        .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+
+        let device = device.ok_or("D3D11 device null")?;
+        let context = context.ok_or("D3D11 context null")?;
+
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+
+        let video_device: ID3D11VideoDevice = device
+            .cast()
+            .map_err(|e| format!("ID3D11VideoDevice: {e}"))?;
+        let video_context: ID3D11VideoContext = context
+            .cast()
+            .map_err(|e| format!("ID3D11VideoContext: {e}"))?;
+
+        let dxgi_dev: IDXGIDevice = device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
+        let adapter = dxgi_dev
+            .GetAdapter()
+            .map_err(|e| format!("GetAdapter: {e}"))?;
+        let dxgi_factory: IDXGIFactory2 = adapter
+            .GetParent()
+            .map_err(|e| format!("GetParent IDXGIFactory2: {e}"))?;
+
+        let mut reset_token = 0u32;
+        let mut dxgi_manager = None;
+        MFCreateDXGIDeviceManager(&mut reset_token, &mut dxgi_manager)
+            .map_err(|e| format!("MFCreateDXGIDeviceManager: {e}"))?;
+        let dxgi_manager = dxgi_manager.ok_or("IMFDXGIDeviceManager null")?;
+        dxgi_manager
+            .ResetDevice(&device, reset_token)
+            .map_err(|e| format!("ResetDevice: {e}"))?;
+
+        Ok(SharedGpu {
+            device,
+            context,
+            video_device,
+            video_context,
+            dxgi_factory,
+            dxgi_manager,
+            blt_lock: Mutex::new(()),
+        })
+    });
+
+    match res {
+        Ok(g) => Ok(g),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+pub fn ensure_native_ready() -> Result<(), String> {
+    // Media Foundation is always required; D3D11VA hardware is opportunistic with automatic CPU+GDI fallback.
+    ensure_mf_started()?;
+    let _ = shared_gpu();
+    Ok(())
+}
+
+/// Releases cached NVIDIA/AMD D3D11 driver surfaces & staging buffers back to Windows
+/// ONLY when no native playback session is active (so ClearState never disrupts live streams).
+pub fn trim_gpu_memory() {
+    if ACTIVE_NATIVE_SESSIONS.load(Ordering::Acquire) > 0 {
+        return;
+    }
+    if let Some(Ok(gpu)) = SHARED_GPU.get() {
+        let _g = gpu.blt_lock.lock().ok();
+        if ACTIVE_NATIVE_SESSIONS.load(Ordering::Acquire) > 0 {
+            return;
+        }
+        unsafe {
+            gpu.context.ClearState();
+            gpu.context.Flush();
+            if let Ok(dxgi3) = gpu.device.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
+        }
+    }
+}
+
+/// Event-driven bounded MPSC queue replacing `sync_channel` + `sleep(4ms)` polling.
+/// Wakes producers/consumers immediately on push/pop/close with zero polling wakeups.
+struct BoundedQueue<T> {
+    inner: Mutex<BoundedQueueState<T>>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    cap: usize,
+}
+
+struct BoundedQueueState<T> {
+    buf: VecDeque<T>,
+    closed: bool,
+    waiting_pop: bool,
+    waiting_push: bool,
+}
+
+impl<T> BoundedQueue<T> {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(BoundedQueueState {
+                buf: VecDeque::with_capacity(cap),
+                closed: false,
+                waiting_pop: false,
+                waiting_push: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            cap: cap.max(1),
+        })
+    }
+
+    fn close(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.closed = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+
+    fn push(&self, item: T, sess_stop: &AtomicBool, sh: &NativeShared) -> bool {
+        let wake_pop = {
+            let mut g = self.inner.lock().unwrap();
+            while g.buf.len() >= self.cap && !g.closed && !should_stop(sess_stop, sh) {
+                g.waiting_push = true;
+                g = self.not_full.wait(g).unwrap();
+            }
+            g.waiting_push = false;
+            if g.closed || should_stop(sess_stop, sh) {
+                return false;
+            }
+            g.buf.push_back(item);
+            let w = g.waiting_pop;
+            if w {
+                g.waiting_pop = false;
+            }
+            w
+        };
+        if wake_pop {
+            self.not_empty.notify_one();
+        }
+        true
+    }
+
+    fn pop_timeout(&self, timeout: Duration) -> Option<Option<T>> {
+        let (res, wake_push) = {
+            let mut g = self.inner.lock().unwrap();
+            if g.buf.is_empty() && !g.closed {
+                g.waiting_pop = true;
+                let (ng, _) = self.not_empty.wait_timeout(g, timeout).unwrap();
+                g = ng;
+                g.waiting_pop = false;
+            }
+            if let Some(item) = g.buf.pop_front() {
+                let w = g.waiting_push;
+                if w {
+                    g.waiting_push = false;
+                }
+                (Some(Some(item)), w)
+            } else if g.closed {
+                (None, false)
+            } else {
+                (Some(None), false)
+            }
+        };
+        if wake_push {
+            self.not_full.notify_one();
+        }
+        res
+    }
+
+    fn try_pop(&self) -> Option<T> {
+        let (item, wake_push) = {
+            let mut g = self.inner.lock().unwrap();
+            let item = g.buf.pop_front();
+            let w = item.is_some() && g.waiting_push;
+            if w {
+                g.waiting_push = false;
+            }
+            (item, w)
+        };
+        if wake_push {
+            self.not_full.notify_one();
+        }
+        item
+    }
+}
+
+/// Microsecond-interpolated audio clock anchor: eliminates 21.3ms AAC frame-step judder
+/// so 60.00 FPS video frames pace with sub-millisecond smoothness!
+#[derive(Clone, Copy)]
+struct AudioClockAnchor {
+    wall: Instant,
+    pts_us: i64,
+    speed: f64,
+}
+
+impl AudioClockAnchor {
+    #[inline]
+    fn current_pts_us(&self, now: Instant) -> i64 {
+        let elapsed_us = now.saturating_duration_since(self.wall).as_micros() as f64;
+        self.pts_us + (elapsed_us * self.speed) as i64
+    }
+}
+
+/// Reusable Media Foundation input/output sample & buffer (zero COM allocations per frame!).
+struct ReusableMfSample {
+    sample: IMFSample,
+    buf: IMFMediaBuffer,
+    cap: u32,
+}
+
+impl ReusableMfSample {
+    unsafe fn new(initial_cap: u32) -> Result<Self, String> {
+        let cap = initial_cap.max(4096);
+        let sample = MFCreateSample().map_err(|e| format!("MFCreateSample: {e}"))?;
+        let buf = MFCreateMemoryBuffer(cap).map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
+        sample
+            .AddBuffer(&buf)
+            .map_err(|e| format!("AddBuffer: {e}"))?;
+        Ok(Self { sample, buf, cap })
+    }
+
+    unsafe fn fill_from_slice(&mut self, data: &[u8], sample_time_100ns: i64) -> Result<&IMFSample, String> {
+        let need = data.len() as u32;
+        if need > self.cap {
+            let new_cap = (need + 16384).next_power_of_two();
+            let new_buf =
+                MFCreateMemoryBuffer(new_cap).map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
+            let _ = self.sample.RemoveAllBuffers();
+            self.sample
+                .AddBuffer(&new_buf)
+                .map_err(|e| format!("AddBuffer: {e}"))?;
+            self.buf = new_buf;
+            self.cap = new_cap;
+        }
+        let mut dst = std::ptr::null_mut();
+        self.buf
+            .Lock(&mut dst, None, None)
+            .map_err(|e| format!("Lock: {e}"))?;
+        std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+        let _ = self.buf.Unlock();
+        let _ = self.buf.SetCurrentLength(need);
+        let _ = self.sample.SetSampleTime(sample_time_100ns);
+        Ok(&self.sample)
+    }
+
+    unsafe fn reset_for_output(&self) {
+        let _ = self.buf.SetCurrentLength(0);
+    }
+}
+
+/// Shared atomic control & telemetry state between UI thread and native decode/render threads.
+struct NativeShared {
+    stop: AtomicBool,
+    paused: AtomicBool,
+    muted: AtomicBool,
+    hwdec: AtomicBool,
+    volume_x100: AtomicU32,     // 0..=15000 (10000 = 100%)
+    speed_x1000: AtomicU32,     // 500..=2000 (1000 = 1.0x)
+    brightness_x100: AtomicU32, // 20..=200 (100 = 1.0 normal)
+    target_hwnd: AtomicIsize,   // Updated live if Qt recreates child HWND during splitter/dock relayout
+
+    // Telemetry
+    width: AtomicU32,
+    height: AtomicU32,
+    fps_x100: AtomicU32,
+    frames_presented: AtomicU64,
+    avsync_ms: AtomicI64,
+    cache_ms: AtomicU32,
+    audio_anchor: Mutex<Option<AudioClockAnchor>>,
+}
+
+impl NativeShared {
+    fn new(hwnd: isize, volume: f64, muted: bool, hwdec: bool) -> Arc<Self> {
+        Arc::new(Self {
+            stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            muted: AtomicBool::new(muted),
+            hwdec: AtomicBool::new(hwdec),
+            volume_x100: AtomicU32::new((volume.clamp(0.0, 150.0) * 100.0) as u32),
+            speed_x1000: AtomicU32::new(1000),
+            brightness_x100: AtomicU32::new(100),
+            target_hwnd: AtomicIsize::new(hwnd),
+            width: AtomicU32::new(0),
+            height: AtomicU32::new(0),
+            fps_x100: AtomicU32::new(0),
+            frames_presented: AtomicU64::new(0),
+            avsync_ms: AtomicI64::new(0),
+            cache_ms: AtomicU32::new(0),
+            audio_anchor: Mutex::new(None),
+        })
+    }
+
+    fn set_audio_clock(&self, pts_us: i64, speed: f64) {
+        if let Ok(mut g) = self.audio_anchor.lock() {
+            *g = Some(AudioClockAnchor {
+                wall: Instant::now(),
+                pts_us,
+                speed,
+            });
+        }
+    }
+
+    fn clear_audio_clock(&self) {
+        if let Ok(mut g) = self.audio_anchor.lock() {
+            *g = None;
+        }
+    }
+
+    fn read_audio_clock_us(&self) -> Option<i64> {
+        self.audio_anchor
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|a| a.current_pts_us(Instant::now())))
+    }
+}
+
+struct SessionHandles {
+    stop: Arc<AtomicBool>,
+    vid_q: Arc<BoundedQueue<VideoEsPkt>>,
+    aud_q: Arc<BoundedQueue<AudioEsPkt>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl SessionHandles {
+    fn stop_and_join(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.vid_q.close();
+        self.aud_q.close();
+        for h in self.threads.drain(..) {
+            let _ = h.join();
+        }
+        ACTIVE_NATIVE_SESSIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub struct NativePlayer {
+    hwnd: isize,
+    shared: Arc<NativeShared>,
+    session: Option<SessionHandles>,
+}
+
+impl NativePlayer {
+    pub fn new(hwnd: isize, volume: f64, muted: bool, hwdec: bool) -> Result<Self, String> {
+        ensure_native_ready()?;
+        Ok(Self {
+            hwnd,
+            shared: NativeShared::new(hwnd, volume, muted, hwdec),
+            session: None,
+        })
+    }
+
+    pub fn set_hwnd(&mut self, hwnd: isize) {
+        if hwnd != 0 && hwnd != self.hwnd {
+            self.hwnd = hwnd;
+            self.shared.target_hwnd.store(hwnd, Ordering::Release);
+        }
+    }
+
+    pub fn load_pipe(&mut self, pipe: Arc<StreamPipe>) {
+        self.stop();
+
+        self.shared.stop.store(false, Ordering::SeqCst);
+        self.shared.paused.store(false, Ordering::SeqCst);
+        self.shared.width.store(0, Ordering::Relaxed);
+        self.shared.height.store(0, Ordering::Relaxed);
+        self.shared.fps_x100.store(0, Ordering::Relaxed);
+        self.shared.avsync_ms.store(0, Ordering::Relaxed);
+        self.shared.cache_ms.store(0, Ordering::Relaxed);
+        self.shared.clear_audio_clock();
+
+        let sess_stop = Arc::new(AtomicBool::new(false));
+        let vid_q = BoundedQueue::<VideoEsPkt>::new(32);
+        let aud_q = BoundedQueue::<AudioEsPkt>::new(40);
+        ACTIVE_NATIVE_SESSIONS.fetch_add(1, Ordering::AcqRel);
+
+        let mut threads = Vec::with_capacity(3);
+
+        // 1. Demux thread (StreamPipe -> TsDemuxer -> Video & Audio bounded queues)
+        {
+            let pipe_c = pipe.clone();
+            let vq = vid_q.clone();
+            let aq = aud_q.clone();
+            let stop_c = sess_stop.clone();
+            let sh = self.shared.clone();
+            if let Ok(h) = std::thread::Builder::new()
+                .name("molto-ts-demux".to_string())
+                .spawn(move || run_demux_thread(pipe_c, vq, aq, stop_c, sh))
+            {
+                threads.push(h);
+            }
+        }
+
+        // 2. Hardware Video Decode + D3D11 VideoProcessor Present thread
+        {
+            let hwnd = self.hwnd;
+            let vq = vid_q.clone();
+            let stop_c = sess_stop.clone();
+            let sh = self.shared.clone();
+            if let Ok(h) = std::thread::Builder::new()
+                .name("molto-d3d11-vid".to_string())
+                .spawn(move || run_video_thread(hwnd, vq, stop_c, sh))
+            {
+                threads.push(h);
+            }
+        }
+
+        // 3. Hardware/Native AAC Decode + WASAPI Audio Clock thread
+        {
+            let aq = aud_q.clone();
+            let stop_c = sess_stop.clone();
+            let sh = self.shared.clone();
+            if let Ok(h) = std::thread::Builder::new()
+                .name("molto-wasapi-aud".to_string())
+                .spawn(move || run_audio_thread(aq, stop_c, sh))
+            {
+                threads.push(h);
+            }
+        }
+
+        self.session = Some(SessionHandles {
+            stop: sess_stop,
+            vid_q,
+            aud_q,
+            threads,
+        });
+    }
+
+    pub fn stop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        if let Some(sess) = self.session.take() {
+            sess.stop_and_join();
+        }
+    }
+
+    pub fn set_volume(&self, vol: f64) {
+        self.shared
+            .volume_x100
+            .store((vol.clamp(0.0, 150.0) * 100.0) as u32, Ordering::Relaxed);
+    }
+
+    pub fn set_mute(&self, muted: bool) {
+        self.shared.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn set_speed(&self, speed: f64) {
+        self.shared
+            .speed_x1000
+            .store((speed.clamp(0.5, 2.0) * 1000.0) as u32, Ordering::Relaxed);
+    }
+
+    pub fn set_brightness(&self, brightness: f64) {
+        self.shared
+            .brightness_x100
+            .store((brightness.clamp(0.2, 2.0) * 100.0) as u32, Ordering::Relaxed);
+    }
+
+    pub fn set_hwdec(&self, enabled: bool) {
+        self.shared.hwdec.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn get_video_info(&self) -> (i64, i64, f64) {
+        (
+            self.shared.width.load(Ordering::Relaxed) as i64,
+            self.shared.height.load(Ordering::Relaxed) as i64,
+            self.shared.fps_x100.load(Ordering::Relaxed) as f64 / 100.0,
+        )
+    }
+
+    pub fn get_avsync(&self) -> f64 {
+        self.shared.avsync_ms.load(Ordering::Relaxed) as f64 / 1000.0
+    }
+
+    pub fn get_cache_duration(&self) -> f64 {
+        self.shared.cache_ms.load(Ordering::Relaxed) as f64 / 1000.0
+    }
+
+    pub fn is_buffering(&self) -> bool {
+        self.shared.frames_presented.load(Ordering::Relaxed) == 0
+    }
+
+    #[cfg(test)]
+    pub fn frames_presented(&self) -> u64 {
+        self.shared.frames_presented.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for NativePlayer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct VideoEsPkt {
+    pts_us: i64,
+    dts_us: i64,
+    data: Vec<u8>,
+}
+
+struct AudioEsPkt {
+    pts_us: i64,
+    sample_rate: u32,
+    channels: u16,
+    data: Vec<u8>,
+}
+
+fn should_stop(sess_stop: &AtomicBool, sh: &NativeShared) -> bool {
+    sess_stop.load(Ordering::Relaxed) || sh.stop.load(Ordering::Relaxed)
+}
+
+fn run_demux_thread(
+    pipe: Arc<StreamPipe>,
+    vid_q: Arc<BoundedQueue<VideoEsPkt>>,
+    aud_q: Arc<BoundedQueue<AudioEsPkt>>,
+    sess_stop: Arc<AtomicBool>,
+    sh: Arc<NativeShared>,
+) {
+    let mut demux = TsDemuxer::new();
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut pkts = Vec::with_capacity(32);
+
+    while !should_stop(&sess_stop, &sh) && !pipe.is_closed() {
+        let n = pipe.read_blocking(&mut buf);
+        if n == 0 {
+            break;
+        }
+        pkts.clear();
+        demux.push_bytes(&buf[..n], &mut pkts);
+        for pkt in pkts.drain(..) {
+            if should_stop(&sess_stop, &sh) {
+                break;
+            }
+            match pkt {
+                DemuxPacket::Video {
+                    codec,
+                    pts_us,
+                    dts_us,
+                    data,
+                } => {
+                    if codec == VideoCodec::H264 {
+                        let _ = vid_q.push(
+                            VideoEsPkt {
+                                pts_us,
+                                dts_us,
+                                data,
+                            },
+                            &sess_stop,
+                            &sh,
+                        );
+                    }
+                }
+                DemuxPacket::Audio {
+                    pts_us,
+                    sample_rate,
+                    channels,
+                    data,
+                } => {
+                    let _ = aud_q.push(
+                        AudioEsPkt {
+                            pts_us,
+                            sample_rate,
+                            channels,
+                            data,
+                        },
+                        &sess_stop,
+                        &sh,
+                    );
+                }
+            }
+        }
+    }
+    vid_q.close();
+    aud_q.close();
+}
+
+// ================================================================================================
+// VIDEO DECODE (D3D11VA H.264 MFT) + HARDWARE BLIT (ID3D11VideoProcessorBlt -> IDXGISwapChain1)
+// ================================================================================================
+
+fn unpack_u64_pair(v: u64) -> (u32, u32) {
+    ((v >> 32) as u32, (v & 0xFFFF_FFFF) as u32)
+}
+
+unsafe fn configure_h264_output(
+    mft: &IMFTransform,
+    sh: &NativeShared,
+) -> Result<(u32, u32, u32, u32, bool), String> {
+    let mut chosen: Option<IMFMediaType> = None;
+    for i in 0..32u32 {
+        let Ok(mt) = mft.GetOutputAvailableType(0, i) else {
+            break;
+        };
+        if let Ok(sub) = mt.GetGUID(&MF_MT_SUBTYPE) {
+            if sub == MFVideoFormat_NV12 {
+                chosen = Some(mt);
+                break;
+            }
+        }
+    }
+    let out_mt = chosen.ok_or("H264 MFT: no NV12 output type")?;
+    mft.SetOutputType(0, &out_mt, 0)
+        .map_err(|e| format!("H264 SetOutputType: {e}"))?;
+
+    let (surf_w, surf_h) = out_mt
+        .GetUINT64(&MF_MT_FRAME_SIZE)
+        .map(unpack_u64_pair)
+        .unwrap_or((1920, 1080));
+
+    // Read clean display aperture (e.g. 1920x1080 instead of 1920x1088 macroblock padding)
+    let mut disp_w = surf_w;
+    let mut disp_h = surf_h;
+    let mut area_bytes = [0u8; std::mem::size_of::<MFVideoArea>()];
+    if out_mt
+        .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area_bytes, None)
+        .is_ok()
+    {
+        let area: MFVideoArea = std::ptr::read_unaligned(area_bytes.as_ptr() as *const MFVideoArea);
+        if area.Area.cx > 0 && area.Area.cy > 0 {
+            disp_w = area.Area.cx as u32;
+            disp_h = area.Area.cy as u32;
+        }
+    }
+
+    if let Ok(fr) = out_mt.GetUINT64(&MF_MT_FRAME_RATE) {
+        let (num, den) = unpack_u64_pair(fr);
+        if den > 0 && num > 0 {
+            let fps_x100 = ((num as u64 * 100) / den as u64).min(24000) as u32;
+            sh.fps_x100.store(fps_x100, Ordering::Relaxed);
+        }
+    }
+
+    if disp_w > 0 && disp_h > 0 {
+        sh.width.store(disp_w, Ordering::Relaxed);
+        sh.height.store(disp_h, Ordering::Relaxed);
+    }
+
+    let info = mft
+        .GetOutputStreamInfo(0)
+        .map_err(|e| format!("GetOutputStreamInfo: {e}"))?;
+    let provides_samples = (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
+    Ok((surf_w, surf_h, disp_w, disp_h, provides_samples))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlitOutcome {
+    Presented,
+    SkippedOccluded,
+}
+
+struct VideoBlitter {
+    hwnd: HWND,
+    swapchain: IDXGISwapChain1,
+    dst_w: u32,
+    dst_h: u32,
+    vp_enum: Option<ID3D11VideoProcessorEnumerator>,
+    vp: Option<ID3D11VideoProcessor>,
+    cached_ov: Option<ID3D11VideoProcessorOutputView>,
+    vp_src_w: u32,
+    vp_src_h: u32,
+    vp_dst_w: u32,
+    vp_dst_h: u32,
+    last_brightness: u32,
+    last_rects_key: (u32, u32, u32, u32),
+    pending_resize: Option<(u32, u32, Instant)>,
+    occluded_since: Option<Instant>,
+    needs_surface_refresh: bool,
+}
+
+impl VideoBlitter {
+    unsafe fn new(gpu: &SharedGpu, hwnd: HWND) -> Result<Self, String> {
+        let mut r = RECT::default();
+        let _ = GetClientRect(hwnd, &mut r);
+        let w = (r.right - r.left).max(16) as u32;
+        let h = (r.bottom - r.top).max(16) as u32;
+
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: 0,
+        };
+
+        let swapchain = gpu
+            .dxgi_factory
+            .CreateSwapChainForHwnd(&gpu.device, hwnd, &desc, None, None)
+            .map_err(|e| format!("CreateSwapChainForHwnd: {e}"))?;
+
+        // Immediately paint dark Moltorino backdrop (#080707) so Qt HWND never flashes gray/white before frame 0!
+        if let Ok(backbuf) = swapchain.GetBuffer::<ID3D11Texture2D>(0) {
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            if gpu.device.CreateRenderTargetView(&backbuf, None, Some(&mut rtv)).is_ok() {
+                if let Some(rtv) = rtv {
+                    let _g = gpu.blt_lock.lock().ok();
+                    let dark = [8.0f32 / 255.0, 7.0f32 / 255.0, 7.0f32 / 255.0, 1.0f32];
+                    gpu.context.ClearRenderTargetView(&rtv, &dark);
+                    let _ = swapchain.Present(0, DXGI_PRESENT(0));
+                }
+            }
+        }
+
+        Ok(Self {
+            hwnd,
+            swapchain,
+            dst_w: w,
+            dst_h: h,
+            vp_enum: None,
+            vp: None,
+            cached_ov: None,
+            vp_src_w: 0,
+            vp_src_h: 0,
+            vp_dst_w: 0,
+            vp_dst_h: 0,
+            last_brightness: 100,
+            last_rects_key: (0, 0, 0, 0),
+            pending_resize: None,
+            occluded_since: None,
+            needs_surface_refresh: false,
+        })
+    }
+
+    /// Marks the Flip-Model swapchain surface stale (after minimize/hide/occlusion)
+    /// so the very next visible frame re-binds backbuffer + rects cleanly onto DWM.
+    fn mark_surface_stale(&mut self) {
+        self.needs_surface_refresh = true;
+    }
+
+    unsafe fn ensure_size_and_vp(
+        &mut self,
+        gpu: &SharedGpu,
+        src_w: u32,
+        src_h: u32,
+    ) -> Result<(), String> {
+        let mut r = RECT::default();
+        if GetClientRect(self.hwnd, &mut r).is_ok() {
+            let cw = (r.right - r.left).max(0) as u32;
+            let ch = (r.bottom - r.top).max(0) as u32;
+            if self.needs_surface_refresh && cw >= 16 && ch >= 16 {
+                self.needs_surface_refresh = false;
+                self.pending_resize = None;
+                self.cached_ov = None;
+                gpu.context.Flush();
+                self.swapchain
+                    .ResizeBuffers(0, cw, ch, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
+                    .map_err(|e| format!("ResizeBuffers(refresh): {e}"))?;
+                self.dst_w = cw;
+                self.dst_h = ch;
+                self.last_rects_key = (0, 0, 0, 0);
+                self.last_brightness = u32::MAX;
+            } else if cw >= 16 && ch >= 16 && (cw != self.dst_w || ch != self.dst_h) {
+                let now = Instant::now();
+                let ready = match self.pending_resize {
+                    Some((pw, ph, since)) if pw == cw && ph == ch => {
+                        now.duration_since(since) >= Duration::from_millis(45)
+                    }
+                    _ => {
+                        self.pending_resize = Some((cw, ch, now));
+                        false
+                    }
+                };
+                if ready {
+                    self.pending_resize = None;
+                    self.cached_ov = None;
+                    gpu.context.Flush();
+                    self.swapchain
+                        .ResizeBuffers(0, cw, ch, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
+                        .map_err(|e| format!("ResizeBuffers: {e}"))?;
+                    self.dst_w = cw;
+                    self.dst_h = ch;
+                }
+            } else {
+                self.pending_resize = None;
+            }
+        }
+
+        if self.vp.is_none()
+            || self.vp_src_w != src_w
+            || self.vp_src_h != src_h
+            || self.dst_w > self.vp_dst_w
+            || self.dst_h > self.vp_dst_h
+        {
+            self.cached_ov = None;
+            let need_w = self.dst_w.max(src_w);
+            let need_h = self.dst_h.max(src_h);
+            let (cap_w, cap_h) = if need_w <= 1280 && need_h <= 720 {
+                (1280, 720)
+            } else if need_w <= 1920 && need_h <= 1080 {
+                (1920, 1080)
+            } else {
+                ((need_w + 255) & !255, (need_h + 255) & !255)
+            };
+            let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputWidth: src_w.max(16),
+                InputHeight: src_h.max(16),
+                OutputWidth: cap_w,
+                OutputHeight: cap_h,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                ..Default::default()
+            };
+            let vp_enum = gpu
+                .video_device
+                .CreateVideoProcessorEnumerator(&desc)
+                .map_err(|e| format!("CreateVideoProcessorEnumerator: {e}"))?;
+            let vp = gpu
+                .video_device
+                .CreateVideoProcessor(&vp_enum, 0)
+                .map_err(|e| format!("CreateVideoProcessor: {e}"))?;
+
+            let bg = D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    RGBA: D3D11_VIDEO_COLOR_RGBA {
+                        R: 8.0 / 255.0,
+                        G: 7.0 / 255.0,
+                        B: 7.0 / 255.0,
+                        A: 1.0,
+                    },
+                },
+            };
+            gpu.video_context
+                .VideoProcessorSetOutputBackgroundColor(&vp, false, &bg);
+
+            self.vp_enum = Some(vp_enum);
+            self.vp = Some(vp);
+            self.vp_src_w = src_w;
+            self.vp_src_h = src_h;
+            self.vp_dst_w = cap_w;
+            self.vp_dst_h = cap_h;
+            self.last_brightness = u32::MAX;
+            self.last_rects_key = (0, 0, 0, 0);
+        }
+
+        if self.cached_ov.is_none() {
+            if let Some(ref vp_enum) = self.vp_enum {
+                let backbuf: ID3D11Texture2D = self
+                    .swapchain
+                    .GetBuffer(0)
+                    .map_err(|e| format!("SwapChain GetBuffer: {e}"))?;
+                let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                    },
+                };
+                let mut ov = None;
+                gpu.video_device
+                    .CreateVideoProcessorOutputView(&backbuf, vp_enum, &ov_desc, Some(&mut ov))
+                    .map_err(|e| format!("CreateVideoProcessorOutputView: {e}"))?;
+                self.cached_ov = ov;
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn blit_and_present(
+        &mut self,
+        gpu: &SharedGpu,
+        tex: &ID3D11Texture2D,
+        subresource: u32,
+        disp_w: u32,
+        disp_h: u32,
+        brightness_x100: u32,
+    ) -> Result<BlitOutcome, String> {
+        // While occluded behind a fullscreen app / locked screen, skip GPU blits completely
+        // and probe DXGI_PRESENT_TEST every 250ms; auto-refresh surface the instant we're visible.
+        #[cfg(not(test))]
+        if let Some(last_probe) = self.occluded_since {
+            if last_probe.elapsed() < Duration::from_millis(250) {
+                return Ok(BlitOutcome::SkippedOccluded);
+            }
+            let test = self.swapchain.Present(0, DXGI_PRESENT_TEST);
+            if test == DXGI_STATUS_OCCLUDED {
+                self.occluded_since = Some(Instant::now());
+                return Ok(BlitOutcome::SkippedOccluded);
+            }
+            if test.is_err() {
+                self.cached_ov = None;
+                return Err(format!("SwapChain Present(TEST): {:?}", test));
+            }
+            self.occluded_since = None;
+            self.needs_surface_refresh = true;
+        }
+
+        // Serialize shared ID3D11VideoContext state + Blt across concurrent multi-stream tiles
+        let _gpu_guard = gpu.blt_lock.lock().ok();
+
+        let mut tex_desc = Default::default();
+        tex.GetDesc(&mut tex_desc);
+        let src_w = tex_desc.Width.max(disp_w);
+        let src_h = tex_desc.Height.max(disp_h);
+
+        self.ensure_size_and_vp(gpu, src_w, src_h)?;
+        let (Some(ref vp_enum), Some(ref vp), Some(ref ov)) =
+            (&self.vp_enum, &self.vp, &self.cached_ov)
+        else {
+            return Ok(BlitOutcome::SkippedOccluded);
+        };
+
+        let rects_key = (disp_w, disp_h, self.dst_w, self.dst_h);
+        if rects_key != self.last_rects_key {
+            self.last_rects_key = rects_key;
+            let dw = self.dst_w as f64;
+            let dh = self.dst_h as f64;
+            let sw = disp_w.max(1) as f64;
+            let sh = disp_h.max(1) as f64;
+            let scale = (dw / sw).min(dh / sh);
+            let out_w = (sw * scale).round() as i32;
+            let out_h = (sh * scale).round() as i32;
+            let ox = ((self.dst_w as i32 - out_w) / 2).max(0);
+            let oy = ((self.dst_h as i32 - out_h) / 2).max(0);
+
+            let src_rect = RECT {
+                left: 0,
+                top: 0,
+                right: disp_w as i32,
+                bottom: disp_h as i32,
+            };
+            let dst_rect = RECT {
+                left: ox,
+                top: oy,
+                right: ox + out_w,
+                bottom: oy + out_h,
+            };
+            let target_rect = RECT {
+                left: 0,
+                top: 0,
+                right: self.dst_w as i32,
+                bottom: self.dst_h as i32,
+            };
+
+            gpu.video_context
+                .VideoProcessorSetStreamSourceRect(vp, 0, true, Some(&src_rect));
+            gpu.video_context
+                .VideoProcessorSetStreamDestRect(vp, 0, true, Some(&dst_rect));
+            gpu.video_context
+                .VideoProcessorSetOutputTargetRect(vp, true, Some(&target_rect));
+        }
+
+        if brightness_x100 != self.last_brightness {
+            self.last_brightness = brightness_x100;
+            if let Ok(range) = vp_enum
+                .GetVideoProcessorFilterRange(D3D11_VIDEO_PROCESSOR_FILTER_BRIGHTNESS)
+            {
+                let norm = ((brightness_x100 as f64 / 100.0) - 1.0).clamp(-1.0, 1.0);
+                let val = if norm >= 0.0 {
+                    range.Default + ((range.Maximum - range.Default) as f64 * norm) as i32
+                } else {
+                    range.Default + ((range.Default - range.Minimum) as f64 * norm) as i32
+                };
+                let enable = brightness_x100 != 100;
+                gpu.video_context.VideoProcessorSetStreamFilter(
+                    vp,
+                    0,
+                    D3D11_VIDEO_PROCESSOR_FILTER_BRIGHTNESS,
+                    enable,
+                    val,
+                );
+            }
+        }
+
+        let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: subresource,
+                },
+            },
+        };
+        let mut iv = None;
+        gpu.video_device
+            .CreateVideoProcessorInputView(tex, vp_enum, &iv_desc, Some(&mut iv))
+            .map_err(|e| format!("CreateVideoProcessorInputView: {e}"))?;
+
+        let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: ManuallyDrop::new(iv),
+            ..Default::default()
+        }];
+        let blt_res = gpu.video_context.VideoProcessorBlt(vp, ov, 0, &streams);
+        let [s0] = streams;
+        let _ = ManuallyDrop::into_inner(s0.pInputSurface);
+        drop(_gpu_guard);
+        if let Err(e) = blt_res {
+            self.cached_ov = None;
+            return Err(format!("VideoProcessorBlt: {e}"));
+        }
+
+        let pres = self.swapchain.Present(0, DXGI_PRESENT(0));
+        #[cfg(not(test))]
+        if pres == DXGI_STATUS_OCCLUDED {
+            self.occluded_since = Some(Instant::now());
+            return Ok(BlitOutcome::SkippedOccluded);
+        }
+        if pres.is_err() {
+            self.cached_ov = None;
+            return Err(format!("SwapChain Present: {:?}", pres));
+        }
+        Ok(BlitOutcome::Presented)
+    }
+}
+
+/// Per-thread high-resolution waitable timer (Windows 10 1803+) for sub-millisecond
+/// frame pacing without raising global system timer resolution or wasting power.
+struct HighResTimer {
+    handle: Option<HANDLE>,
+}
+
+impl HighResTimer {
+    fn new() -> Self {
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+            .ok()
+        };
+        Self { handle }
+    }
+
+    fn sleep_duration(&self, dur: Duration) {
+        if let Some(h) = self.handle {
+            let ticks_100ns = -((dur.as_nanos() / 100).max(1) as i64);
+            unsafe {
+                if SetWaitableTimer(h, &ticks_100ns, 0, None, None, false).is_ok() {
+                    let _ = WaitForSingleObject(h, 50);
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(dur);
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+unsafe fn is_hwnd_renderable(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    #[cfg(not(test))]
+    {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if !root.0.is_null() && IsIconic(root).as_bool() {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetClientRect(hwnd, &mut r).is_ok() {
+            if (r.right - r.left) < 16 || (r.bottom - r.top) < 16 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Reusable CPU-to-GPU NV12 uploader for when hardware D3D11VA H.264 decode is unavailable
+/// (or fails) on an older GPU, while D3D11 VideoProcessor scaling/display still works.
+struct Nv12GpuUploader {
+    staging: ID3D11Texture2D,
+    gpu_tex: ID3D11Texture2D,
+    w: u32,
+    h: u32,
+}
+
+impl Nv12GpuUploader {
+    unsafe fn upload<'a>(
+        slot: &'a mut Option<Self>,
+        gpu: &SharedGpu,
+        surf_w: u32,
+        surf_h: u32,
+        src_ptr: *const u8,
+        src_stride: usize,
+        src_len: usize,
+    ) -> Result<&'a ID3D11Texture2D, String> {
+        let w = (surf_w.max(2)) & !1;
+        let h = (surf_h.max(2)) & !1;
+        let need_bytes = src_stride.saturating_mul(h as usize + (h as usize) / 2);
+        if src_ptr.is_null() || src_stride < w as usize || src_len < need_bytes {
+            return Err("NV12 CPU buffer too small".into());
+        }
+
+        let need_recreate = slot
+            .as_ref()
+            .map(|u| u.w != w || u.h != h)
+            .unwrap_or(true);
+        if need_recreate {
+            *slot = None;
+            let base = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut gpu_tex = None;
+            gpu.device
+                .CreateTexture2D(&base, None, Some(&mut gpu_tex))
+                .map_err(|e| format!("CreateTexture2D(NV12 default): {e}"))?;
+            let gpu_tex = gpu_tex.ok_or("NV12 default tex null")?;
+
+            let stg_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..base
+            };
+            let mut staging = None;
+            gpu.device
+                .CreateTexture2D(&stg_desc, None, Some(&mut staging))
+                .map_err(|e| format!("CreateTexture2D(NV12 staging): {e}"))?;
+            let staging = staging.ok_or("NV12 staging tex null")?;
+
+            *slot = Some(Self {
+                staging,
+                gpu_tex,
+                w,
+                h,
+            });
+        }
+
+        let up = slot.as_ref().unwrap();
+        let _g = gpu.blt_lock.lock().map_err(|_| "gpu lock poisoned")?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        gpu.context
+            .Map(&up.staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+            .map_err(|e| format!("Map(NV12 staging): {e}"))?;
+
+        let dst_stride = mapped.RowPitch as usize;
+        let dst_ptr = mapped.pData as *mut u8;
+        let total_rows = (h as usize) + (h as usize) / 2;
+        if dst_stride == src_stride {
+            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, dst_stride * total_rows);
+        } else {
+            let row_w = w as usize;
+            for r in 0..total_rows {
+                std::ptr::copy_nonoverlapping(
+                    src_ptr.add(r * src_stride),
+                    dst_ptr.add(r * dst_stride),
+                    row_w,
+                );
+            }
+        }
+        gpu.context.Unmap(&up.staging, 0);
+        gpu.context.CopyResource(&up.gpu_tex, &up.staging);
+        Ok(&up.gpu_tex)
+    }
+}
+
+/// Pure Win32 GDI fallback blitter (BT.709 NV12 -> BGRA32 + StretchDIBits) for ultra-old PCs,
+/// missing GPU drivers, or software/RDP adapters where D3D11 VideoProcessor is unavailable.
+struct GdiBlitter {
+    bgra: Vec<u8>,
+    last_w: u32,
+    last_h: u32,
+}
+
+impl GdiBlitter {
+    fn new() -> Self {
+        Self {
+            bgra: Vec::new(),
+            last_w: 0,
+            last_h: 0,
+        }
+    }
+
+    unsafe fn present_nv12(
+        &mut self,
+        hwnd: HWND,
+        src_ptr: *const u8,
+        src_stride: usize,
+        src_len: usize,
+        surf_h: u32,
+        disp_w: u32,
+        disp_h: u32,
+        brightness_x100: u32,
+    ) -> bool {
+        let w = disp_w as usize;
+        let h = disp_h as usize;
+        let sh = surf_h.max(disp_h) as usize;
+        if w < 2 || h < 2 || src_ptr.is_null() || src_stride < w {
+            return false;
+        }
+        let need_bytes = src_stride.saturating_mul(sh + (h + 1) / 2);
+        if src_len < need_bytes {
+            return false;
+        }
+
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_err() {
+            return false;
+        }
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        if cw < 16 || ch < 16 {
+            return false;
+        }
+
+        let needed_bgra = w * h * 4;
+        if self.bgra.len() != needed_bgra {
+            self.bgra.resize(needed_bgra, 0);
+        }
+
+        let br_scale = ((brightness_x100.clamp(20, 200) as i32) * 256) / 100;
+        let uv_base = src_ptr.add(src_stride * sh);
+        let dst = self.bgra.as_mut_ptr();
+
+        // Fast integer BT.709 NV12 -> BGRA32 (top-down DIB via negative biHeight)
+        for y in 0..h {
+            let y_row = src_ptr.add(y * src_stride);
+            let uv_row = uv_base.add((y >> 1) * src_stride);
+            let out_row = dst.add(y * w * 4);
+            let mut x = 0usize;
+            while x + 1 < w {
+                let u = *uv_row.add(x) as i32 - 128;
+                let v = *uv_row.add(x + 1) as i32 - 128;
+                let rv = 459 * v;
+                let guv = -55 * u - 136 * v;
+                let bu = 541 * u;
+
+                for k in 0..2usize {
+                    let yy = (*y_row.add(x + k) as i32 - 16).max(0) * 298;
+                    let mut r = (yy + rv + 128) >> 8;
+                    let mut g = (yy + guv + 128) >> 8;
+                    let mut b = (yy + bu + 128) >> 8;
+                    if br_scale != 256 {
+                        r = (r * br_scale) >> 8;
+                        g = (g * br_scale) >> 8;
+                        b = (b * br_scale) >> 8;
+                    }
+                    let p = out_row.add((x + k) * 4);
+                    *p = b.clamp(0, 255) as u8;
+                    *p.add(1) = g.clamp(0, 255) as u8;
+                    *p.add(2) = r.clamp(0, 255) as u8;
+                    *p.add(3) = 255;
+                }
+                x += 2;
+            }
+        }
+
+        // Preserve aspect ratio inside client rect
+        let src_ar = disp_w as f64 / disp_h as f64;
+        let dst_ar = cw as f64 / ch as f64;
+        let (out_w, out_h) = if dst_ar > src_ar {
+            (((ch as f64 * src_ar).round() as i32).max(1), ch)
+        } else {
+            (cw, ((cw as f64 / src_ar).round() as i32).max(1))
+        };
+        let ox = (cw - out_w) / 2;
+        let oy = (ch - out_h) / 2;
+
+        let hdc = GetDC(hwnd);
+        if hdc.is_invalid() {
+            return false;
+        }
+
+        // Paint dark letterbox bars (#080707) when resizing or when bars exist
+        if (cw as u32 != self.last_w || ch as u32 != self.last_h) && (ox > 0 || oy > 0) {
+            let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0007_0708));
+            if ox > 0 {
+                let left_bar = RECT { left: 0, top: 0, right: ox, bottom: ch };
+                let right_bar = RECT { left: ox + out_w, top: 0, right: cw, bottom: ch };
+                let _ = FillRect(hdc, &left_bar, brush);
+                let _ = FillRect(hdc, &right_bar, brush);
+            }
+            if oy > 0 {
+                let top_bar = RECT { left: 0, top: 0, right: cw, bottom: oy };
+                let bot_bar = RECT { left: 0, top: oy + out_h, right: cw, bottom: ch };
+                let _ = FillRect(hdc, &top_bar, brush);
+                let _ = FillRect(hdc, &bot_bar, brush);
+            }
+            let _ = DeleteObject(brush);
+        }
+        self.last_w = cw as u32;
+        self.last_h = ch as u32;
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: disp_w as i32,
+                biHeight: -(disp_h as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let _ = SetStretchBltMode(hdc, COLORONCOLOR);
+        let drawn = StretchDIBits(
+            hdc,
+            ox,
+            oy,
+            out_w,
+            out_h,
+            0,
+            0,
+            disp_w as i32,
+            disp_h as i32,
+            Some(self.bgra.as_ptr() as *const _),
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        let _ = ReleaseDC(hwnd, hdc);
+        drawn > 0
+    }
+}
+
+unsafe fn create_configured_h264_mft(
+    gpu: Option<&SharedGpu>,
+    allow_hw: bool,
+    sh: &NativeShared,
+) -> Result<(IMFTransform, bool, u32, u32, u32, u32, bool), String> {
+    let setup_once = |try_hw: bool| -> Result<(IMFTransform, u32, u32, u32, u32, bool), String> {
+        let mft: IMFTransform =
+            CoCreateInstance(&CLSID_CMS_H264_DECODER_MFT, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("H264 MFT CoCreateInstance: {e}"))?;
+
+        if try_hw {
+            let g = gpu.ok_or("No D3D11 GPU")?;
+            mft.ProcessMessage(
+                MFT_MESSAGE_SET_D3D_MANAGER,
+                g.dxgi_manager.as_raw() as usize,
+            )
+            .map_err(|e| format!("MFT_MESSAGE_SET_D3D_MANAGER: {e}"))?;
+        }
+
+        let in_mt = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType: {e}"))?;
+        let _ = in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+        let _ = in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264);
+        let _ = in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+        mft.SetInputType(0, &in_mt, 0)
+            .map_err(|e| format!("H264 SetInputType: {e}"))?;
+
+        let (sw, sh_h, dw, dh, ps) = configure_h264_output(&mft, sh)?;
+        let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        Ok((mft, sw, sh_h, dw, dh, ps))
+    };
+
+    if allow_hw && gpu.is_some() {
+        if let Ok((mft, sw, sh_h, dw, dh, ps)) = setup_once(true) {
+            return Ok((mft, true, sw, sh_h, dw, dh, ps));
+        }
+    }
+
+    // Automatic CPU H.264 decode fallback whenever D3D11VA is unavailable or refused by driver
+    let (mft, sw, sh_h, dw, dh, ps) = setup_once(false)?;
+    Ok((mft, false, sw, sh_h, dw, dh, ps))
+}
+
+unsafe fn destroy_blitter(blitter: &mut Option<VideoBlitter>, gpu: Option<&SharedGpu>) {
+    if let Some(mut old) = blitter.take() {
+        if let Some(g) = gpu {
+            let _g = g.blt_lock.lock().ok();
+            old.cached_ov = None;
+            old.vp = None;
+            old.vp_enum = None;
+            drop(old);
+            g.context.Flush();
+        }
+    }
+}
+
+fn record_presented_frame(frame_ts_window: &mut VecDeque<Instant>, sh: &NativeShared) {
+    sh.frames_presented.fetch_add(1, Ordering::Relaxed);
+    let now = Instant::now();
+    frame_ts_window.push_back(now);
+    while frame_ts_window
+        .front()
+        .map(|t| now.duration_since(*t) > Duration::from_secs(1))
+        .unwrap_or(false)
+    {
+        frame_ts_window.pop_front();
+    }
+    if let Some(oldest) = frame_ts_window.front() {
+        let span_ms = now.duration_since(*oldest).as_millis();
+        if span_ms >= 900 && frame_ts_window.len() >= 10 {
+            let measured = ((frame_ts_window.len() as u64 * 100_000) / span_ms as u64)
+                .min(24_000) as u32;
+            sh.fps_x100.store(measured, Ordering::Relaxed);
+        }
+    }
+}
+
+fn run_video_thread(
+    hwnd_raw: isize,
+    vid_q: Arc<BoundedQueue<VideoEsPkt>>,
+    sess_stop: Arc<AtomicBool>,
+    sh: Arc<NativeShared>,
+) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if ensure_mf_started().is_err() {
+            return;
+        }
+        let gpu: Option<&'static SharedGpu> = shared_gpu().ok();
+        let allow_hw = sh.hwdec.load(Ordering::Relaxed);
+
+        let Ok((mut mft, mut using_hw, mut surf_w, mut surf_h, mut disp_w, mut disp_h, mut provides_samples)) =
+            create_configured_h264_mft(gpu, allow_hw, &sh)
+        else {
+            return;
+        };
+
+        let initial_hwnd = HWND(hwnd_raw as *mut _);
+        let mut blitter: Option<VideoBlitter> = if let Some(g) = gpu {
+            if is_hwnd_renderable(initial_hwnd) {
+                VideoBlitter::new(g, initial_hwnd).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut nv12_uploader: Option<Nv12GpuUploader> = None;
+        let mut gdi_blitter: Option<GdiBlitter> = None;
+        let mut last_blitter_fail: Option<Instant> = None;
+        let mut was_hidden = false;
+        let pace_timer = HighResTimer::new();
+
+        let mut fallback_wall_start: Option<(Instant, i64)> = None;
+        let mut frame_ts_window: VecDeque<Instant> = VecDeque::with_capacity(80);
+        let mut got_sps = false;
+        let mut hw_consec_errors: u32 = 0;
+
+        while !should_stop(&sess_stop, &sh) {
+            if sh.paused.load(Ordering::Relaxed) {
+                fallback_wall_start = None;
+                frame_ts_window.clear();
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+
+            let pkt = match vid_q.pop_timeout(Duration::from_millis(30)) {
+                Some(Some(p)) => p,
+                Some(None) => continue,
+                None => break,
+            };
+
+            if !got_sps {
+                if !contains_h264_sps(&pkt.data) {
+                    continue;
+                }
+                got_sps = true;
+            }
+
+            // Fresh immutable IMFSample for H.264 ProcessInput (MFT holds input refs asynchronously!)
+            let Ok(sample) = MFCreateSample() else {
+                continue;
+            };
+            let Ok(buf) = MFCreateMemoryBuffer(pkt.data.len() as u32) else {
+                continue;
+            };
+            let mut dst_ptr = std::ptr::null_mut();
+            if buf.Lock(&mut dst_ptr, None, None).is_ok() {
+                std::ptr::copy_nonoverlapping(pkt.data.as_ptr(), dst_ptr, pkt.data.len());
+                let _ = buf.Unlock();
+                let _ = buf.SetCurrentLength(pkt.data.len() as u32);
+            }
+            let _ = sample.AddBuffer(&buf);
+            let _ = sample.SetSampleTime(pkt.pts_us * 10);
+            let _ = pkt.dts_us;
+
+            let in_res = mft.ProcessInput(0, &sample, 0);
+            let mut fatal_hw_err = false;
+            if let Err(ref e) = in_res {
+                if e.code() == MF_E_NOTACCEPTING {
+                    let out_err = drain_video_outputs(
+                        gpu,
+                        &mft,
+                        &mut blitter,
+                        &mut nv12_uploader,
+                        &mut gdi_blitter,
+                        &mut last_blitter_fail,
+                        &mut was_hidden,
+                        &pace_timer,
+                        &mut surf_w,
+                        &mut surf_h,
+                        &mut disp_w,
+                        &mut disp_h,
+                        &mut provides_samples,
+                        &mut fallback_wall_start,
+                        &mut frame_ts_window,
+                        &sess_stop,
+                        &sh,
+                    );
+                    if out_err {
+                        fatal_hw_err = true;
+                    } else if let Err(e2) = mft.ProcessInput(0, &sample, 0) {
+                        if e2.code() != MF_E_NOTACCEPTING {
+                            fatal_hw_err = true;
+                        }
+                    }
+                } else {
+                    fatal_hw_err = true;
+                }
+            }
+
+            if drain_video_outputs(
+                gpu,
+                &mft,
+                &mut blitter,
+                &mut nv12_uploader,
+                &mut gdi_blitter,
+                &mut last_blitter_fail,
+                &mut was_hidden,
+                &pace_timer,
+                &mut surf_w,
+                &mut surf_h,
+                &mut disp_w,
+                &mut disp_h,
+                &mut provides_samples,
+                &mut fallback_wall_start,
+                &mut frame_ts_window,
+                &sess_stop,
+                &sh,
+            ) {
+                fatal_hw_err = true;
+            }
+
+            // Seamless runtime fallback: if D3D11VA hardware decoder errors repeatedly, switch to CPU MFT.
+            if using_hw {
+                if fatal_hw_err {
+                    hw_consec_errors += 1;
+                    if hw_consec_errors >= 5 {
+                        let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                        let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                        if let Ok((sw_mft, _, sw, sh_h, dw, dh, ps)) =
+                            create_configured_h264_mft(gpu, false, &sh)
+                        {
+                            mft = sw_mft;
+                            using_hw = false;
+                            surf_w = sw;
+                            surf_h = sh_h;
+                            disp_w = dw;
+                            disp_h = dh;
+                            provides_samples = ps;
+                            got_sps = false;
+                            hw_consec_errors = 0;
+                        }
+                    }
+                } else {
+                    hw_consec_errors = 0;
+                }
+            }
+        }
+
+        let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        if using_hw {
+            let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+        }
+        drop(nv12_uploader);
+        drop(gdi_blitter);
+        destroy_blitter(&mut blitter, gpu);
+        drop(mft);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn present_gpu_texture(
+    gpu: &SharedGpu,
+    wanted: HWND,
+    tex: &ID3D11Texture2D,
+    sub: u32,
+    disp_w: u32,
+    disp_h: u32,
+    blitter: &mut Option<VideoBlitter>,
+    last_blitter_fail: &mut Option<Instant>,
+    sh: &NativeShared,
+) -> Option<BlitOutcome> {
+    let need_rebind = blitter.as_ref().map(|b| b.hwnd != wanted).unwrap_or(true);
+    if need_rebind {
+        let backoff_ok = last_blitter_fail
+            .map(|t| t.elapsed() >= Duration::from_millis(250))
+            .unwrap_or(true);
+        if backoff_ok {
+            destroy_blitter(blitter, Some(gpu));
+            match VideoBlitter::new(gpu, wanted) {
+                Ok(b) => {
+                    *blitter = Some(b);
+                    *last_blitter_fail = None;
+                }
+                Err(_) => {
+                    *last_blitter_fail = Some(Instant::now());
+                }
+            }
+        }
+    }
+    let br = sh.brightness_x100.load(Ordering::Relaxed);
+    if let Some(b) = blitter.as_mut() {
+        match b.blit_and_present(gpu, tex, sub, disp_w, disp_h, br) {
+            Ok(outcome) => {
+                *last_blitter_fail = None;
+                Some(outcome)
+            }
+            Err(_) => {
+                destroy_blitter(blitter, Some(gpu));
+                *last_blitter_fail = Some(Instant::now());
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Drains decoded frames from the H.264 MFT. Returns `true` if a non-recoverable MFT error occurred.
+#[allow(clippy::too_many_arguments)]
+unsafe fn drain_video_outputs(
+    gpu: Option<&SharedGpu>,
+    mft: &IMFTransform,
+    blitter: &mut Option<VideoBlitter>,
+    nv12_uploader: &mut Option<Nv12GpuUploader>,
+    gdi_blitter: &mut Option<GdiBlitter>,
+    last_blitter_fail: &mut Option<Instant>,
+    was_hidden: &mut bool,
+    pace_timer: &HighResTimer,
+    surf_w: &mut u32,
+    surf_h: &mut u32,
+    disp_w: &mut u32,
+    disp_h: &mut u32,
+    provides_samples: &mut bool,
+    fallback_wall_start: &mut Option<(Instant, i64)>,
+    frame_ts_window: &mut VecDeque<Instant>,
+    sess_stop: &AtomicBool,
+    sh: &NativeShared,
+) -> bool {
+    loop {
+        if should_stop(sess_stop, sh) {
+            return false;
+        }
+        let alloc_sample = if !*provides_samples {
+            if let Ok(info) = mft.GetOutputStreamInfo(0) {
+                if let (Ok(s), Ok(b)) = (
+                    MFCreateSample(),
+                    MFCreateMemoryBuffer(info.cbSize.max(4 * 1024 * 1024)),
+                ) {
+                    let _ = s.AddBuffer(&b);
+                    Some(s)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: 0,
+            pSample: ManuallyDrop::new(alloc_sample),
+            dwStatus: 0,
+            pEvents: ManuallyDrop::new(None),
+        }];
+        let mut status = 0u32;
+        let res = mft.ProcessOutput(0, &mut out_buf, &mut status);
+        let [ob0] = out_buf;
+        let sample_opt = ManuallyDrop::into_inner(ob0.pSample);
+        let _events = ManuallyDrop::into_inner(ob0.pEvents);
+
+        match res {
+            Ok(()) => {
+                if let Some(out_sample) = sample_opt {
+                    let pts_us = out_sample.GetSampleTime().unwrap_or(0) / 10;
+
+                    // Pace video frame strictly to the WASAPI hardware audio clock!
+                    let drop_late =
+                        pace_to_clock(pts_us, fallback_wall_start, pace_timer, sess_stop, sh);
+                    if !drop_late {
+                        let wanted = HWND(sh.target_hwnd.load(Ordering::Acquire) as *mut _);
+                        // Skip all rendering work when tile is hidden, minimized, or too small.
+                        if !is_hwnd_renderable(wanted) {
+                            *was_hidden = true;
+                        } else {
+                            if *was_hidden {
+                                *was_hidden = false;
+                                if let Some(b) = blitter.as_mut() {
+                                    b.mark_surface_stale();
+                                }
+                            }
+                            if let Ok(buf) = out_sample.GetBufferByIndex(0) {
+                                // Fast path: zero-copy D3D11VA GPU texture directly from NVDEC/QuickSync/VCN
+                                if let (Some(g), Ok(dxgi_buf)) = (gpu, buf.cast::<IMFDXGIBuffer>())
+                                {
+                                    let mut raw_tex = std::ptr::null_mut();
+                                    if dxgi_buf
+                                        .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
+                                        .is_ok()
+                                        && !raw_tex.is_null()
+                                    {
+                                        let tex = ID3D11Texture2D::from_raw(raw_tex);
+                                        if let Ok(sub) = dxgi_buf.GetSubresourceIndex() {
+                                            if present_gpu_texture(
+                                                g,
+                                                wanted,
+                                                &tex,
+                                                sub,
+                                                *disp_w,
+                                                *disp_h,
+                                                blitter,
+                                                last_blitter_fail,
+                                                sh,
+                                            ) == Some(BlitOutcome::Presented)
+                                            {
+                                                record_presented_frame(frame_ts_window, sh);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Fallback path: CPU-decoded NV12 frame -> GPU VideoProcessor (if available) or GDI
+                                    let mut presented = false;
+                                    let br = sh.brightness_x100.load(Ordering::Relaxed);
+                                    if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
+                                        let mut scan0 = std::ptr::null_mut();
+                                        let mut pitch = 0i32;
+                                        if buf2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
+                                            let stride = pitch.unsigned_abs() as usize;
+                                            let cur_len = buf
+                                                .GetCurrentLength()
+                                                .map(|v| v as usize)
+                                                .unwrap_or_else(|_| {
+                                                    stride * (*surf_h as usize * 3 / 2)
+                                                });
+                                            if let Some(g) = gpu {
+                                                if let Ok(tex) = Nv12GpuUploader::upload(
+                                                    nv12_uploader,
+                                                    g,
+                                                    *surf_w,
+                                                    *surf_h,
+                                                    scan0,
+                                                    stride,
+                                                    cur_len,
+                                                ) {
+                                                    match present_gpu_texture(
+                                                        g,
+                                                        wanted,
+                                                        tex,
+                                                        0,
+                                                        *disp_w,
+                                                        *disp_h,
+                                                        blitter,
+                                                        last_blitter_fail,
+                                                        sh,
+                                                    ) {
+                                                        Some(BlitOutcome::Presented) => {
+                                                            presented = true;
+                                                        }
+                                                        Some(BlitOutcome::SkippedOccluded) => {
+                                                            presented = false;
+                                                        }
+                                                        None => {
+                                                            let gb = gdi_blitter
+                                                                .get_or_insert_with(GdiBlitter::new);
+                                                            presented = gb.present_nv12(
+                                                                wanted, scan0, stride, cur_len,
+                                                                *surf_h, *disp_w, *disp_h, br,
+                                                            );
+                                                        }
+                                                    }
+                                                } else {
+                                                    let gb = gdi_blitter
+                                                        .get_or_insert_with(GdiBlitter::new);
+                                                    presented = gb.present_nv12(
+                                                        wanted, scan0, stride, cur_len, *surf_h,
+                                                        *disp_w, *disp_h, br,
+                                                    );
+                                                }
+                                            } else {
+                                                let gb = gdi_blitter
+                                                    .get_or_insert_with(GdiBlitter::new);
+                                                presented = gb.present_nv12(
+                                                    wanted, scan0, stride, cur_len, *surf_h,
+                                                    *disp_w, *disp_h, br,
+                                                );
+                                            }
+                                            let _ = buf2d.Unlock2D();
+                                        }
+                                    } else {
+                                        let mut ptr = std::ptr::null_mut();
+                                        let mut cur_len = 0u32;
+                                        if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
+                                            let stride = (*surf_w).max(*disp_w) as usize;
+                                            let len = cur_len as usize;
+                                            if let Some(g) = gpu {
+                                                if let Ok(tex) = Nv12GpuUploader::upload(
+                                                    nv12_uploader,
+                                                    g,
+                                                    *surf_w,
+                                                    *surf_h,
+                                                    ptr,
+                                                    stride,
+                                                    len,
+                                                ) {
+                                                    match present_gpu_texture(
+                                                        g,
+                                                        wanted,
+                                                        tex,
+                                                        0,
+                                                        *disp_w,
+                                                        *disp_h,
+                                                        blitter,
+                                                        last_blitter_fail,
+                                                        sh,
+                                                    ) {
+                                                        Some(BlitOutcome::Presented) => {
+                                                            presented = true;
+                                                        }
+                                                        Some(BlitOutcome::SkippedOccluded) => {
+                                                            presented = false;
+                                                        }
+                                                        None => {
+                                                            let gb = gdi_blitter
+                                                                .get_or_insert_with(GdiBlitter::new);
+                                                            presented = gb.present_nv12(
+                                                                wanted, ptr, stride, len, *surf_h,
+                                                                *disp_w, *disp_h, br,
+                                                            );
+                                                        }
+                                                    }
+                                                } else {
+                                                    let gb = gdi_blitter
+                                                        .get_or_insert_with(GdiBlitter::new);
+                                                    presented = gb.present_nv12(
+                                                        wanted, ptr, stride, len, *surf_h, *disp_w,
+                                                        *disp_h, br,
+                                                    );
+                                                }
+                                            } else {
+                                                let gb = gdi_blitter
+                                                    .get_or_insert_with(GdiBlitter::new);
+                                                presented = gb.present_nv12(
+                                                    wanted, ptr, stride, len, *surf_h, *disp_w,
+                                                    *disp_h, br,
+                                                );
+                                            }
+                                            let _ = buf.Unlock();
+                                        }
+                                    }
+                                    if presented {
+                                        record_presented_frame(frame_ts_window, sh);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // out_sample drops right here -> returns NV12 surface immediately to pool!
+                }
+            }
+            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                if let Ok((sw, sh_h, dw, dh, ps)) = configure_h264_output(mft, sh) {
+                    *surf_w = sw;
+                    *surf_h = sh_h;
+                    *disp_w = dw;
+                    *disp_h = dh;
+                    *provides_samples = ps;
+                }
+            }
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
+/// Paces a video frame's PTS against the interpolated WASAPI audio clock (or wall clock before audio starts).
+/// Returns `true` if frame is >160ms late and should be dropped to stay locked to live audio.
+fn pace_to_clock(
+    pts_us: i64,
+    fallback_wall: &mut Option<(Instant, i64)>,
+    pace_timer: &HighResTimer,
+    sess_stop: &AtomicBool,
+    sh: &NativeShared,
+) -> bool {
+    let clock_us = if let Some(ac) = sh.read_audio_clock_us() {
+        ac
+    } else {
+        let (t0, p0) = *fallback_wall.get_or_insert_with(|| (Instant::now(), pts_us));
+        p0 + t0.elapsed().as_micros() as i64
+    };
+
+    let diff_us = pts_us - clock_us;
+    sh.avsync_ms.store(diff_us / 1000, Ordering::Relaxed);
+
+    if diff_us < -160_000 {
+        return true; // drop late frame
+    }
+    if diff_us > 500_000 {
+        *fallback_wall = Some((Instant::now(), pts_us));
+        return false;
+    }
+    if diff_us > 1_000 {
+        let target = Instant::now() + Duration::from_micros(diff_us as u64);
+        while Instant::now() < target {
+            if should_stop(sess_stop, sh) || sh.paused.load(Ordering::Relaxed) {
+                break;
+            }
+            let rem = target.saturating_duration_since(Instant::now());
+            if rem <= Duration::from_micros(500) {
+                break;
+            }
+            pace_timer.sleep_duration(rem.min(Duration::from_millis(8)));
+        }
+    }
+    false
+}
+
+/// Quick Annex-B scan for SPS (NAL type 7) so hardware decode starts with full sequence parameters.
+fn contains_h264_sps(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 4 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            let nal_pos = if data[i + 2] == 1 {
+                Some(i + 3)
+            } else if data[i + 2] == 0 && data[i + 3] == 1 && i + 4 < data.len() {
+                Some(i + 4)
+            } else {
+                None
+            };
+            if let Some(p) = nal_pos {
+                if (data[p] & 0x1F) == 7 {
+                    return true;
+                }
+                i = p + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+// ================================================================================================
+// AUDIO DECODE (AAC ADTS MFT) + WASAPI SHARED-MODE OUTPUT + EXACT AUDIO CLOCK
+// ================================================================================================
+
+struct WasapiOut {
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    event: Option<HANDLE>,
+    mix_rate: u32,
+    mix_channels: u16,
+    buf_frames: u32,
+    started: bool,
+    resample_phase: f64,
+}
+
+impl WasapiOut {
+    unsafe fn new() -> Result<Self, String> {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?;
+        let client: IAudioClient = device
+            .Activate(CLSCTX_INPROC_SERVER, None)
+            .map_err(|e| format!("Activate IAudioClient: {e}"))?;
+
+        let mix_ptr = client
+            .GetMixFormat()
+            .map_err(|e| format!("GetMixFormat: {e}"))?;
+        let mix_rate = (*mix_ptr).nSamplesPerSec;
+        let mix_channels = (*mix_ptr).nChannels;
+
+        // Prefer event-driven WASAPI (zero polling sleeps); fall back cleanly to timer-driven if refused.
+        let mut event: Option<HANDLE> = None;
+        let mut init_res = client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            1_600_000,
+            0,
+            mix_ptr as *const WAVEFORMATEX,
+            None,
+        );
+        if init_res.is_ok() {
+            if let Ok(ev) = CreateEventW(None, false, false, None) {
+                if client.SetEventHandle(ev).is_ok() {
+                    event = Some(ev);
+                } else {
+                    let _ = CloseHandle(ev);
+                }
+            }
+        } else {
+            init_res = client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                0,
+                1_600_000,
+                0,
+                mix_ptr as *const WAVEFORMATEX,
+                None,
+            );
+        }
+        CoTaskMemFree(Some(mix_ptr as *const _));
+        init_res.map_err(|e| format!("IAudioClient::Initialize: {e}"))?;
+
+        let buf_frames = client
+            .GetBufferSize()
+            .map_err(|e| format!("GetBufferSize: {e}"))?;
+        let render: IAudioRenderClient = client
+            .GetService()
+            .map_err(|e| format!("GetService IAudioRenderClient: {e}"))?;
+
+        Ok(Self {
+            client,
+            render,
+            event,
+            mix_rate,
+            mix_channels,
+            buf_frames,
+            started: false,
+            resample_phase: 0.0,
+        })
+    }
+
+    #[inline]
+    unsafe fn wait_for_space(&self) {
+        if let Some(ev) = self.event {
+            let _ = WaitForSingleObject(ev, 25);
+        } else {
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    unsafe fn start(&mut self) {
+        if !self.started && self.client.Start().is_ok() {
+            self.started = true;
+        }
+    }
+
+    unsafe fn stop(&mut self) {
+        if self.started {
+            let _ = self.client.Stop();
+            self.started = false;
+        }
+    }
+
+    unsafe fn buffered_us(&self) -> Result<i64, ()> {
+        let pad = self.client.GetCurrentPadding().map_err(|_| ())? as i64;
+        Ok((pad * 1_000_000) / self.mix_rate.max(1) as i64)
+    }
+
+    /// Writes stereo float32 PCM (at `src_rate` * `speed`) into WASAPI shared buffer with volume/mute.
+    /// Uses zero-write AUDCLNT_BUFFERFLAGS_SILENT when muted, zero-interpolation fast path for 1:1 48kHz,
+    /// event-driven buffer waits, and returns Err(()) if the audio endpoint was invalidated/disconnected.
+    unsafe fn write_stereo_f32(
+        &mut self,
+        src_stereo: &[f32],
+        src_rate: u32,
+        speed: f64,
+        gain: f32,
+        sess_stop: &AtomicBool,
+        sh: &NativeShared,
+    ) -> Result<(), ()> {
+        let src_frames = src_stereo.len() / 2;
+        if src_frames == 0 {
+            return Ok(());
+        }
+        let ratio = (src_rate as f64 * speed) / self.mix_rate.max(1) as f64;
+        let fast_1to1 = (ratio - 1.0).abs() < 1e-4 && self.mix_channels == 2;
+        let ch_out = self.mix_channels as usize;
+
+        if fast_1to1 {
+            self.resample_phase = 0.0;
+            let mut written = 0usize;
+            while written < src_frames
+                && !should_stop(sess_stop, sh)
+                && !sh.paused.load(Ordering::Relaxed)
+            {
+                let pad = self.client.GetCurrentPadding().map_err(|_| ())?;
+                let avail = self.buf_frames.saturating_sub(pad) as usize;
+                if avail < 64 {
+                    if !self.started {
+                        self.start();
+                    }
+                    self.wait_for_space();
+                    continue;
+                }
+                let take = avail.min(src_frames - written);
+                let ptr = self.render.GetBuffer(take as u32).map_err(|_| ())?;
+                if gain == 0.0 {
+                    // Zero-write hardware silence flag: no buffer fill needed when muted!
+                    let _ = self
+                        .render
+                        .ReleaseBuffer(take as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                } else {
+                    let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, take * 2);
+                    let src = &src_stereo[written * 2..(written + take) * 2];
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = s * gain;
+                    }
+                    let _ = self.render.ReleaseBuffer(take as u32, 0);
+                }
+                if !self.started {
+                    self.start();
+                }
+                written += take;
+            }
+            return Ok(());
+        }
+
+        let mut phase = self.resample_phase;
+        let limit = src_frames as f64;
+        while phase < limit
+            && !should_stop(sess_stop, sh)
+            && !sh.paused.load(Ordering::Relaxed)
+        {
+            let rem_out = ((limit - phase) / ratio).ceil().max(1.0) as usize;
+            let pad = self.client.GetCurrentPadding().map_err(|_| ())?;
+            let avail = self.buf_frames.saturating_sub(pad) as usize;
+            if avail < 64 {
+                if !self.started {
+                    self.start();
+                }
+                self.wait_for_space();
+                continue;
+            }
+            let take = avail.min(rem_out);
+            let ptr = self.render.GetBuffer(take as u32).map_err(|_| ())?;
+            if gain == 0.0 {
+                let mut produced = 0usize;
+                while produced < take && phase < limit {
+                    phase += ratio;
+                    produced += 1;
+                }
+                let _ = self
+                    .render
+                    .ReleaseBuffer(produced as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+            } else {
+                let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, take * ch_out);
+                let mut produced = 0usize;
+                for i in 0..take {
+                    if phase >= limit {
+                        break;
+                    }
+                    let idx = (phase as usize).min(src_frames - 1);
+                    let idx1 = (idx + 1).min(src_frames - 1);
+                    let frac = (phase - idx as f64) as f32;
+                    let l =
+                        (src_stereo[idx * 2] * (1.0 - frac) + src_stereo[idx1 * 2] * frac) * gain;
+                    let r = (src_stereo[idx * 2 + 1] * (1.0 - frac)
+                        + src_stereo[idx1 * 2 + 1] * frac)
+                        * gain;
+                    let base = i * ch_out;
+                    if ch_out >= 2 {
+                        dst[base] = l;
+                        dst[base + 1] = r;
+                        for c in 2..ch_out {
+                            dst[base + c] = 0.0;
+                        }
+                    } else if ch_out == 1 {
+                        dst[base] = (l + r) * 0.5;
+                    }
+                    phase += ratio;
+                    produced += 1;
+                }
+                let _ = self.render.ReleaseBuffer(produced as u32, 0);
+            }
+            if !self.started {
+                self.start();
+            }
+        }
+        self.resample_phase = (phase - limit).max(0.0);
+        Ok(())
+    }
+}
+
+impl Drop for WasapiOut {
+    fn drop(&mut self) {
+        unsafe {
+            self.stop();
+            if let Some(ev) = self.event.take() {
+                let _ = CloseHandle(ev);
+            }
+        }
+    }
+}
+
+unsafe fn select_aac_float_output(
+    mft: &IMFTransform,
+    fallback_sr: u32,
+    fallback_ch: u16,
+) -> Result<(u32, u16, u32), String> {
+    let mut chosen = None;
+    for i in 0..16u32 {
+        let Ok(mt) = mft.GetOutputAvailableType(0, i) else {
+            break;
+        };
+        if let Ok(sub) = mt.GetGUID(&MF_MT_SUBTYPE) {
+            if sub == MFAudioFormat_Float {
+                chosen = Some(mt);
+                break;
+            }
+        }
+    }
+    let out_mt = chosen.ok_or("AAC MFT: no Float output")?;
+    mft.SetOutputType(0, &out_mt, 0)
+        .map_err(|e| format!("AAC SetOutputType: {e}"))?;
+
+    let out_sr = out_mt
+        .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+        .unwrap_or(fallback_sr);
+    let out_ch = out_mt
+        .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+        .unwrap_or(fallback_ch as u32) as u16;
+    let info = mft
+        .GetOutputStreamInfo(0)
+        .map_err(|e| format!("AAC GetOutputStreamInfo: {e}"))?;
+    Ok((out_sr, out_ch, info.cbSize.max(65536)))
+}
+
+unsafe fn configure_aac_mft(
+    mft: &IMFTransform,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<(u32, u16, u32), String> {
+    let in_mt = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType: {e}"))?;
+    in_mt
+        .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+        .map_err(|e| e.to_string())?;
+    in_mt
+        .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)
+        .map_err(|e| e.to_string())?;
+    in_mt
+        .SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 1) // 1 = ADTS
+        .map_err(|e| e.to_string())?;
+    in_mt
+        .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)
+        .map_err(|e| e.to_string())?;
+    in_mt
+        .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32)
+        .map_err(|e| e.to_string())?;
+    in_mt
+        .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
+        .map_err(|e| e.to_string())?;
+    let _ = in_mt.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0xFE);
+    // Required 12-byte HEAACWAVEINFO blob for CLSID_CMSAACDecMFT in ADTS mode (wPayloadType = 1, profile = 0xFE)
+    let heaac_user_data: [u8; 12] = [1, 0, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    in_mt
+        .SetBlob(&MF_MT_USER_DATA, &heaac_user_data)
+        .map_err(|e| format!("AAC SetBlob USER_DATA: {e}"))?;
+
+    mft.SetInputType(0, &in_mt, 0)
+        .map_err(|e| format!("AAC SetInputType: {e}"))?;
+
+    let (out_sr, out_ch, bsz) = select_aac_float_output(mft, sample_rate, channels)?;
+    let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    Ok((out_sr, out_ch, bsz))
+}
+
+fn run_audio_thread(
+    aud_q: Arc<BoundedQueue<AudioEsPkt>>,
+    sess_stop: Arc<AtomicBool>,
+    sh: Arc<NativeShared>,
+) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(mft): Result<IMFTransform, _> =
+            CoCreateInstance(&CLSID_CMS_AAC_DEC_MFT, None, CLSCTX_INPROC_SERVER)
+        else {
+            return;
+        };
+
+        let mut wasapi = WasapiOut::new().ok();
+        let mut last_wasapi_retry = Instant::now();
+        let mut configured = false;
+        let mut out_sr = 48_000u32;
+        let mut out_ch = 2u16;
+        let mut stereo_scratch: Vec<f32> = Vec::with_capacity(4096);
+        let mut batch: Vec<AudioEsPkt> = Vec::with_capacity(4);
+        let mut was_paused = false;
+        let Ok(mut in_sample) = ReusableMfSample::new(8192) else {
+            return;
+        };
+        let mut out_sample_holder: Option<ReusableMfSample> = None;
+        let mut no_device_wall: Option<(Instant, i64)> = None;
+
+        while !should_stop(&sess_stop, &sh) {
+            let paused = sh.paused.load(Ordering::Relaxed);
+            if paused {
+                if !was_paused {
+                    if let Some(ref mut w) = wasapi {
+                        w.stop();
+                    }
+                    sh.clear_audio_clock();
+                    no_device_wall = None;
+                    was_paused = true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            } else if was_paused {
+                if let Some(ref mut w) = wasapi {
+                    w.start();
+                }
+                was_paused = false;
+            }
+
+            let pkt = match aud_q.pop_timeout(Duration::from_millis(30)) {
+                Some(Some(p)) => p,
+                Some(None) => continue,
+                None => break,
+            };
+
+            if !configured {
+                match configure_aac_mft(&mft, pkt.sample_rate, pkt.channels) {
+                    Ok((sr, ch, bsz)) => {
+                        out_sr = sr;
+                        out_ch = ch;
+                        out_sample_holder = ReusableMfSample::new(bsz).ok();
+                        configured = true;
+                    }
+                    Err(_) => continue,
+                }
+            }
+
+            batch.clear();
+            batch.push(pkt);
+            while batch.len() < 4 {
+                match aud_q.try_pop() {
+                    Some(p) => batch.push(p),
+                    None => break,
+                }
+            }
+
+            for ap in batch.drain(..) {
+                let Ok(in_ref) = in_sample.fill_from_slice(&ap.data, ap.pts_us * 10) else {
+                    continue;
+                };
+                if mft.ProcessInput(0, in_ref, 0).is_err() {
+                    continue;
+                }
+
+                loop {
+                    let Some(ref out_holder) = out_sample_holder else {
+                        break;
+                    };
+                    out_holder.reset_for_output();
+                    let mut ob = [MFT_OUTPUT_DATA_BUFFER {
+                        dwStreamID: 0,
+                        pSample: ManuallyDrop::new(Some(out_holder.sample.clone())),
+                        dwStatus: 0,
+                        pEvents: ManuallyDrop::new(None),
+                    }];
+                    let mut status = 0u32;
+                    let res = mft.ProcessOutput(0, &mut ob, &mut status);
+                    let [ob0] = ob;
+                    let got_sample = ManuallyDrop::into_inner(ob0.pSample);
+                    let _ev = ManuallyDrop::into_inner(ob0.pEvents);
+
+                    match res {
+                        Ok(()) => {
+                            if let Some(s) = got_sample {
+                                let pts_us = s.GetSampleTime().unwrap_or(ap.pts_us * 10) / 10;
+                                if let Ok(mb) = s.ConvertToContiguousBuffer() {
+                                    let mut p = std::ptr::null_mut();
+                                    let mut cur_len = 0u32;
+                                    if mb.Lock(&mut p, None, Some(&mut cur_len)).is_ok() {
+                                        let floats = std::slice::from_raw_parts(
+                                            p as *const f32,
+                                            (cur_len as usize) / 4,
+                                        );
+                                        stereo_scratch.clear();
+                                        if out_ch == 2 {
+                                            stereo_scratch.extend_from_slice(floats);
+                                        } else if out_ch == 1 {
+                                            for &v in floats {
+                                                stereo_scratch.push(v);
+                                                stereo_scratch.push(v);
+                                            }
+                                        } else if out_ch > 2 {
+                                            let c = out_ch as usize;
+                                            for frame in floats.chunks_exact(c) {
+                                                stereo_scratch.push(frame[0]);
+                                                stereo_scratch.push(frame[1]);
+                                            }
+                                        }
+                                        let _ = mb.Unlock();
+
+                                        let gain = if sh.muted.load(Ordering::Relaxed) {
+                                            0.0
+                                        } else {
+                                            (sh.volume_x100.load(Ordering::Relaxed) as f32)
+                                                / 10_000.0
+                                        };
+                                        let speed =
+                                            (sh.speed_x1000.load(Ordering::Relaxed) as f64)
+                                                / 1000.0;
+
+                                        if wasapi.is_none()
+                                            && last_wasapi_retry.elapsed()
+                                                >= Duration::from_secs(1)
+                                        {
+                                            last_wasapi_retry = Instant::now();
+                                            wasapi = WasapiOut::new().ok();
+                                            if wasapi.is_some() {
+                                                no_device_wall = None;
+                                            }
+                                        }
+
+                                        let mut device_lost = false;
+                                        if let Some(ref mut w) = wasapi {
+                                            if let Ok(buf_us) = w.buffered_us() {
+                                                let played_us = pts_us.saturating_sub(buf_us);
+                                                sh.set_audio_clock(played_us, speed);
+                                                sh.cache_ms.store(
+                                                    (buf_us.max(0) / 1000) as u32,
+                                                    Ordering::Relaxed,
+                                                );
+                                                if w.write_stereo_f32(
+                                                    &stereo_scratch,
+                                                    out_sr,
+                                                    speed,
+                                                    gain,
+                                                    &sess_stop,
+                                                    &sh,
+                                                )
+                                                .is_err()
+                                                {
+                                                    device_lost = true;
+                                                }
+                                            } else {
+                                                device_lost = true;
+                                            }
+                                        }
+                                        if device_lost {
+                                            wasapi = None;
+                                            last_wasapi_retry = Instant::now();
+                                            no_device_wall = None;
+                                        }
+                                        if wasapi.is_none() {
+                                            let (t0, p0) = *no_device_wall
+                                                .get_or_insert_with(|| (Instant::now(), pts_us));
+                                            let target_elapsed =
+                                                pts_us.saturating_sub(p0).max(0) as u64;
+                                            let cur_elapsed = t0.elapsed().as_micros() as u64;
+                                            if target_elapsed > cur_elapsed + 2000 {
+                                                std::thread::sleep(Duration::from_micros(
+                                                    (target_elapsed - cur_elapsed).min(25_000),
+                                                ));
+                                            }
+                                            sh.set_audio_clock(pts_us, speed);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                            if let Ok((sr, ch, bsz)) = select_aac_float_output(&mft, out_sr, out_ch) {
+                                out_sr = sr;
+                                out_ch = ch;
+                                out_sample_holder = ReusableMfSample::new(bsz).ok();
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    }
+}
+
+#[cfg(test)]
+fn load_test_ts() -> Option<Vec<u8>> {
+    std::env::var("MOLTO_TEST_TS")
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+}
+
+#[cfg(test)]
+pub fn bench_d3d11va_decode_1080p60() -> (f64, f64) {
+    let Some(bytes) = load_test_ts() else {
+        return (0.0, 0.0);
+    };
+    let mut demux = TsDemuxer::new();
+    let mut pkts = Vec::new();
+    demux.push_bytes(&bytes, &mut pkts);
+    demux.flush(&mut pkts);
+    let vid_pkts: Vec<Vec<u8>> = pkts
+        .into_iter()
+        .filter_map(|p| match p {
+            DemuxPacket::Video { data, .. } => Some(data),
+            _ => None,
+        })
+        .collect();
+    if vid_pkts.is_empty() {
+        return (0.0, 0.0);
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let gpu = shared_gpu().expect("shared_gpu");
+        let mft: IMFTransform =
+            CoCreateInstance(&CLSID_CMS_H264_DECODER_MFT, None, CLSCTX_INPROC_SERVER).unwrap();
+        let _ = mft.ProcessMessage(
+            MFT_MESSAGE_SET_D3D_MANAGER,
+            gpu.dxgi_manager.as_raw() as usize,
+        );
+        let in_mt = MFCreateMediaType().unwrap();
+        let _ = in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+        let _ = in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264);
+        let _ = in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+        mft.SetInputType(0, &in_mt, 0).unwrap();
+        let sh = NativeShared::new(0, 0.0, true, true);
+        let _ = configure_h264_output(&mft, &sh).unwrap();
+        let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+        let t0 = Instant::now();
+        let mut decoded = 0u32;
+        let mut got_sps = false;
+        for rep in 0..3 {
+            for (idx, data) in vid_pkts.iter().enumerate() {
+                if !got_sps {
+                    if !contains_h264_sps(data) {
+                        continue;
+                    }
+                    got_sps = true;
+                }
+                let sample = MFCreateSample().unwrap();
+                let buf = MFCreateMemoryBuffer(data.len() as u32).unwrap();
+                let mut dst = std::ptr::null_mut();
+                buf.Lock(&mut dst, None, None).unwrap();
+                std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+                let _ = buf.Unlock();
+                let _ = buf.SetCurrentLength(data.len() as u32);
+                let _ = sample.AddBuffer(&buf);
+                let _ = sample.SetSampleTime(((rep * vid_pkts.len() + idx) as i64) * 166_667);
+                let _ = mft.ProcessInput(0, &sample, 0);
+                loop {
+                    let mut ob = [MFT_OUTPUT_DATA_BUFFER {
+                        dwStreamID: 0,
+                        pSample: ManuallyDrop::new(None),
+                        dwStatus: 0,
+                        pEvents: ManuallyDrop::new(None),
+                    }];
+                    let mut st = 0u32;
+                    let r = mft.ProcessOutput(0, &mut ob, &mut st);
+                    let [ob0] = ob;
+                    let s = ManuallyDrop::into_inner(ob0.pSample);
+                    let _ev = ManuallyDrop::into_inner(ob0.pEvents);
+                    match r {
+                        Ok(()) => {
+                            if s.is_some() {
+                                decoded += 1;
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                            let _ = configure_h264_output(&mft, &sh);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+        drop(mft);
+        trim_gpu_memory();
+        if decoded == 0 || dt <= 0.0 {
+            (0.0, 0.0)
+        } else {
+            (decoded as f64 / dt, (dt * 1000.0) / decoded as f64)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    #[test]
+    fn bounded_queue_wakes_immediately_on_close() {
+        let q = BoundedQueue::<u32>::new(2);
+        let q_c = q.clone();
+        let t0 = Instant::now();
+        let h = std::thread::spawn(move || {
+            let res = q_c.pop_timeout(Duration::from_secs(5));
+            assert!(res.is_none());
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        q.close();
+        h.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn h264_sps_detector() {
+        assert!(!contains_h264_sps(&[0, 0, 0, 1, 0x41, 0x9A]));
+        assert!(!contains_h264_sps(&[0, 0, 1, 0x65, 0x88]));
+        assert!(contains_h264_sps(&[0, 0, 0, 1, 0x67, 0x64]));
+    }
+
+    #[test]
+    fn audio_clock_anchor_interpolates_smoothly() {
+        let base = Instant::now();
+        let a = AudioClockAnchor {
+            wall: base,
+            pts_us: 1_000_000,
+            speed: 1.04,
+        };
+        let later = base + Duration::from_millis(10);
+        assert_eq!(a.current_pts_us(later), 1_010_400);
+    }
+
+    #[test]
+    fn two_concurrent_native_players_share_one_d3d11_device() {
+        let Some(bytes) = load_test_ts() else {
+            return;
+        };
+        let bytes = Arc::new(bytes);
+        let mk_hwnd = || unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -32000,
+                -32000,
+                640,
+                360,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let h1 = mk_hwnd();
+        let h2 = mk_hwnd();
+        let mut p1 = NativePlayer::new(h1.0 as isize, 0.0, true, true).unwrap();
+        let mut p2 = NativePlayer::new(h2.0 as isize, 0.0, true, true).unwrap();
+        let pipe1 = StreamPipe::new();
+        let pipe2 = StreamPipe::new();
+        p1.load_pipe(pipe1.clone());
+        p2.load_pipe(pipe2.clone());
+
+        let spawn_feed = |pipe: Arc<StreamPipe>, data: Arc<Vec<u8>>| {
+            std::thread::spawn(move || {
+                for ch in data.chunks(32 * 1024) {
+                    if !pipe.push(ch) {
+                        break;
+                    }
+                }
+                pipe.close();
+            })
+        };
+        let f1 = spawn_feed(pipe1.clone(), bytes.clone());
+        let f2 = spawn_feed(pipe2.clone(), bytes.clone());
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) {
+            if p1.frames_presented() >= 10 && p2.frames_presented() >= 10 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let (w1, ht1, _) = p1.get_video_info();
+        let (w2, ht2, _) = p2.get_video_info();
+        let c1 = p1.frames_presented();
+        let c2 = p2.frames_presented();
+
+        p1.stop();
+        p2.stop();
+        pipe1.close();
+        pipe2.close();
+        let _ = f1.join();
+        let _ = f2.join();
+        unsafe {
+            let _ = DestroyWindow(h1);
+            let _ = DestroyWindow(h2);
+        }
+
+        assert_eq!((w1, ht1), (1920, 1080));
+        assert_eq!((w2, ht2), (1920, 1080));
+        assert!(c1 >= 10 && c2 >= 10, "c1={c1} c2={c2}");
+    }
+
+    #[test]
+    fn native_d3d11va_decodes_real_1080p60_ts_offscreen() {
+        let Some(bytes) = load_test_ts() else {
+            return;
+        };
+
+        // Create invisible offscreen HWND (never visible on desktop!)
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -32000,
+                -32000,
+                640,
+                360,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let mut player = NativePlayer::new(hwnd.0 as isize, 0.0, true, true).unwrap();
+        let pipe = StreamPipe::new();
+        player.load_pipe(pipe.clone());
+
+        let feed_pipe = pipe.clone();
+        let feeder = std::thread::spawn(move || {
+            for chunk in bytes.chunks(32 * 1024) {
+                if !feed_pipe.push(chunk) {
+                    break;
+                }
+            }
+            feed_pipe.close();
+        });
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            if player.frames_presented() >= 15 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let (w, h, fps) = player.get_video_info();
+        let frames = player.frames_presented();
+        player.stop();
+        pipe.close();
+        let _ = feeder.join();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+
+        assert_eq!(w, 1920, "expected 1920px width, got {w}");
+        assert_eq!(h, 1080, "expected 1080px height, got {h}");
+        assert!(frames >= 10, "expected >=10 decoded+blitted GPU frames, got {frames}");
+        let _ = fps;
+    }
+
+    #[test]
+    fn native_software_fallback_decodes_real_1080p60_ts_offscreen() {
+        let Some(bytes) = load_test_ts() else {
+            return;
+        };
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -32000,
+                -32000,
+                640,
+                360,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        // hwdec = false exercises the automatic CPU H.264 MFT fallback path
+        let mut player = NativePlayer::new(hwnd.0 as isize, 0.0, true, false).unwrap();
+        let pipe = StreamPipe::new();
+        player.load_pipe(pipe.clone());
+
+        let feed_pipe = pipe.clone();
+        let feeder = std::thread::spawn(move || {
+            for chunk in bytes.chunks(32 * 1024) {
+                if !feed_pipe.push(chunk) {
+                    break;
+                }
+            }
+            feed_pipe.close();
+        });
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) {
+            if player.frames_presented() >= 12 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let (w, h, _) = player.get_video_info();
+        let frames = player.frames_presented();
+        player.stop();
+        pipe.close();
+        let _ = feeder.join();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+
+        assert_eq!(w, 1920, "SW fallback expected 1920px width, got {w}");
+        assert_eq!(h, 1080, "SW fallback expected 1080px height, got {h}");
+        assert!(
+            frames >= 10,
+            "SW fallback expected >=10 decoded+presented frames, got {frames}"
+        );
+    }
+
+    #[test]
+    fn gdi_blitter_presents_synthetic_nv12_offscreen() {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -32000,
+                -32000,
+                320,
+                180,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let w = 64u32;
+        let h = 36u32;
+        let mut nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+        // Bright neutral gray Y plane
+        for b in &mut nv12[..(w * h) as usize] {
+            *b = 180;
+        }
+        let mut gb = GdiBlitter::new();
+        let ok = unsafe {
+            gb.present_nv12(
+                hwnd,
+                nv12.as_ptr(),
+                w as usize,
+                nv12.len(),
+                h,
+                w,
+                h,
+                100,
+            )
+        };
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        assert!(ok, "GdiBlitter::present_nv12 should succeed on offscreen HWND");
+        assert_eq!(gb.bgra.len(), (w * h * 4) as usize);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_realtime_1080p60_load() {
+        use std::io::Write;
+        let bytes = Arc::new(
+            load_test_ts().expect("set MOLTO_TEST_TS to a 1080p60 .ts capture file"),
+        );
+        let mk_hwnd = || unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -32000,
+                -32000,
+                1280,
+                720,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let run_case = |count: usize, label: &str| {
+            let mut hwnds = Vec::new();
+            let mut players = Vec::new();
+            let mut pipes = Vec::new();
+            let mut feeders = Vec::new();
+            for _ in 0..count {
+                let h = mk_hwnd();
+                let mut p = NativePlayer::new(h.0 as isize, 0.0, true, true).unwrap();
+                let pipe = StreamPipe::new();
+                p.load_pipe(pipe.clone());
+                let fp = pipe.clone();
+                let data = bytes.clone();
+                // Feed at realistic live Twitch 1080p60 cadence (~1.17 MB/s, matching 10.57 MB / 9.0s)
+                let f = std::thread::spawn(move || {
+                    let t0 = Instant::now();
+                    let mut sent: usize = 0;
+                    for chunk in data.chunks(32 * 1024) {
+                        if !fp.push(chunk) {
+                            return;
+                        }
+                        sent += chunk.len();
+                        let target = Duration::from_secs_f64(sent as f64 / 1_200_000.0);
+                        if let Some(rem) = target.checked_sub(t0.elapsed()) {
+                            std::thread::sleep(rem);
+                        }
+                    }
+                    fp.close();
+                });
+                hwnds.push(h);
+                players.push(p);
+                pipes.push(pipe);
+                feeders.push(f);
+            }
+            // Wait 1.5s warmup for decoder + swapchain steady state, then sample for 5.0s
+            std::thread::sleep(Duration::from_millis(1500));
+            let f0: Vec<u64> = players.iter().map(|p| p.frames_presented()).collect();
+            println!("LIVE_CASE_START:{label}:pid={}", std::process::id());
+            let _ = std::io::stdout().flush();
+            std::thread::sleep(Duration::from_secs(5));
+            let f1: Vec<u64> = players.iter().map(|p| p.frames_presented()).collect();
+            let fps: Vec<f64> = f0
+                .iter()
+                .zip(f1.iter())
+                .map(|(a, b)| (b.saturating_sub(*a)) as f64 / 5.0)
+                .collect();
+            println!("LIVE_CASE_END:{label}:frames={f1:?}:fps={fps:.1?}");
+            let _ = std::io::stdout().flush();
+            for p in &mut players {
+                p.stop();
+            }
+            for pipe in &pipes {
+                pipe.close();
+            }
+            for f in feeders {
+                let _ = f.join();
+            }
+            for h in hwnds {
+                unsafe {
+                    let _ = DestroyWindow(h);
+                }
+            }
+        };
+        run_case(1, "1x1080p60");
+        std::thread::sleep(Duration::from_secs(1));
+        run_case(2, "2x1080p60");
+    }
+
+    #[test]
+    fn native_aac_and_wasapi_decodes_real_twitch_audio() {
+        let Some(bytes) = load_test_ts() else {
+            return;
+        };
+        let mut demux = TsDemuxer::new();
+        let mut all_pkts = Vec::new();
+        demux.push_bytes(&bytes, &mut all_pkts);
+        let aud_pkts: Vec<AudioEsPkt> = all_pkts
+            .into_iter()
+            .filter_map(|p| match p {
+                DemuxPacket::Audio {
+                    pts_us,
+                    sample_rate,
+                    channels,
+                    data,
+                } => Some(AudioEsPkt {
+                    pts_us,
+                    sample_rate,
+                    channels,
+                    data,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert!(!aud_pkts.is_empty(), "no audio packets demuxed");
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            ensure_native_ready().unwrap();
+            let _ = WasapiOut::new();
+            let mft: IMFTransform =
+                CoCreateInstance(&CLSID_CMS_AAC_DEC_MFT, None, CLSCTX_INPROC_SERVER).unwrap();
+            let first = &aud_pkts[0];
+            let (out_sr, out_ch, bsz) =
+                configure_aac_mft(&mft, first.sample_rate, first.channels).unwrap();
+            assert_eq!((out_sr, out_ch), (48_000, 2));
+            let mut in_s = ReusableMfSample::new(8192).unwrap();
+            let out_s = ReusableMfSample::new(bsz).unwrap();
+            let mut decoded_frames = 0usize;
+            let mut nonzero_samples = 0usize;
+            let mut last_err = String::new();
+            for ap in aud_pkts.iter().take(40) {
+                let in_ref = in_s.fill_from_slice(&ap.data, ap.pts_us * 10).unwrap();
+                if let Err(e) = mft.ProcessInput(0, in_ref, 0) {
+                    last_err = format!("ProcessInput: {e:?}");
+                    continue;
+                }
+                loop {
+                    out_s.reset_for_output();
+                    let mut ob = [MFT_OUTPUT_DATA_BUFFER {
+                        dwStreamID: 0,
+                        pSample: ManuallyDrop::new(Some(out_s.sample.clone())),
+                        dwStatus: 0,
+                        pEvents: ManuallyDrop::new(None),
+                    }];
+                    let mut st = 0u32;
+                    let res = mft.ProcessOutput(0, &mut ob, &mut st);
+                    let [ob0] = ob;
+                    let got = ManuallyDrop::into_inner(ob0.pSample);
+                    let _ev = ManuallyDrop::into_inner(ob0.pEvents);
+                    match res {
+                        Ok(()) => {
+                            if let Some(s) = got {
+                                if let Ok(mb) = s.ConvertToContiguousBuffer() {
+                                    let mut p = std::ptr::null_mut();
+                                    let mut len = 0u32;
+                                    if mb.Lock(&mut p, None, Some(&mut len)).is_ok() {
+                                        let fl = std::slice::from_raw_parts(
+                                            p as *const f32,
+                                            (len as usize) / 4,
+                                        );
+                                        nonzero_samples +=
+                                            fl.iter().filter(|&&v| v.abs() > 1e-6).count();
+                                        decoded_frames += 1;
+                                        let _ = mb.Unlock();
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                            if let Ok((sr, ch, _)) = select_aac_float_output(&mft, out_sr, out_ch) {
+                                let _ = (sr, ch);
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                        Err(e) => {
+                            last_err = format!("ProcessOutput: {e:?}");
+                            break;
+                        }
+                    }
+                }
+            }
+            assert!(decoded_frames >= 20, "expected >=20 decoded AAC frames, got {decoded_frames}, last_err={last_err}");
+            assert!(nonzero_samples >= 1000, "expected audible nonzero PCM samples, got {nonzero_samples}");
+        }
+    }
+}

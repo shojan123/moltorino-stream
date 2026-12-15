@@ -1,0 +1,3611 @@
+diff --git a/src/Application.cpp b/src/Application.cpp
+index f8c6ac5..8a0f867 100644
+--- a/src/Application.cpp
++++ b/src/Application.cpp
+@@ -93,6 +93,7 @@
+ #include <miniaudio.h>
+ #include <QApplication>
+ #include <QDateTime>
++#include <QPixmapCache>
+ #include <QTimer>
+ #include <QUrl>
+ #include <QUrlQuery>
+@@ -103,7 +104,7 @@ using namespace chatterino;
+ 
+ const QString BTTV_LIVE_UPDATES_URL = "wss://sockets.betterttv.net/ws";
+ const QString SEVENTV_EVENTAPI_URL = "wss://events.7tv.io/v3";
+-constexpr int STARTUP_MEMORY_RELIEF_DELAY_MS = 30'000;
++constexpr int STARTUP_MEMORY_RELIEF_DELAY_MS = 12'000;
+ 
+ std::atomic<bool> STOPPED{false};
+ std::atomic<bool> ABOUT_TO_QUIT{false};
+@@ -421,6 +422,9 @@ void Application::connect()
+ 
+ int Application::run()
+ {
++    // Cap Qt global pixmap cache to 16 MB so UI icons/thumbnails don't bloat RAM
++    QPixmapCache::setCacheLimit(16384);
++
+     QTimer::singleShot(0, this->chatRecordings.get(), [this] {
+         this->chatRecordings->checkRecovery();
+     });
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index af0f4e3..a3dc38c 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -908,12 +908,15 @@ set(SOURCE_FILES
+         widgets/Label.hpp
+         widgets/MarkdownLabel.cpp
+         widgets/MarkdownLabel.hpp
++        widgets/MoltoEngineApi.hpp
+         widgets/Notebook.cpp
+         widgets/Notebook.hpp
+         widgets/OverlayWindow.cpp
+         widgets/OverlayWindow.hpp
+         widgets/PluginRepl.cpp
+         widgets/PluginRepl.hpp
++        widgets/StreamDockWindow.cpp
++        widgets/StreamDockWindow.hpp
+         widgets/Scrollbar.cpp
+         widgets/Scrollbar.hpp
+         widgets/TooltipEntryWidget.cpp
+diff --git a/src/common/Channel.cpp b/src/common/Channel.cpp
+index cbef01b..0ddc2ef 100644
+--- a/src/common/Channel.cpp
++++ b/src/common/Channel.cpp
+@@ -496,7 +496,8 @@ bool Channel::isWritable() const
+     using Type = Channel::Type;
+     auto type = this->getType();
+     return type != Type::TwitchMentions && type != Type::TwitchLive &&
+-           type != Type::TwitchAutomod && type != Type::TwitchActivity;
++           type != Type::TwitchAutomod && type != Type::TwitchActivity &&
++           this->name_ != "/livern";
+ }
+ 
+ void Channel::sendMessage(const QString &message)
+diff --git a/src/messages/Image.cpp b/src/messages/Image.cpp
+index 0bfb37e..02f7173 100644
+--- a/src/messages/Image.cpp
++++ b/src/messages/Image.cpp
+@@ -41,10 +41,10 @@
+ 
+ const auto IMAGE_POOL_CLEANUP_INTERVAL = std::chrono::minutes(1);
+ 
+-const auto IMAGE_POOL_IMAGE_LIFETIME = std::chrono::minutes(10);
++const auto IMAGE_POOL_IMAGE_LIFETIME = std::chrono::minutes(5);
+ 
+-constexpr int64_t IMAGE_POOL_MAX_BYTES = 256LL * 1024 * 1024;
+-constexpr int64_t IMAGE_POOL_TARGET_BYTES = 192LL * 1024 * 1024;
++constexpr int64_t IMAGE_POOL_MAX_BYTES = 128LL * 1024 * 1024;
++constexpr int64_t IMAGE_POOL_TARGET_BYTES = 96LL * 1024 * 1024;
+ constexpr auto IMAGE_POOL_ACTIVE_IMAGE_GRACE = std::chrono::seconds(5);
+ constexpr auto STREAMING_GIF_RECENT_PAINT = std::chrono::seconds(2);
+ 
+@@ -78,8 +78,8 @@ namespace chatterino::detail {
+ class PickerImageReservation
+ {
+ public:
+-    static constexpr int64_t LIMIT = 48LL * 1024 * 1024;
+-    static constexpr int64_t PER_IMAGE = 4LL * 1024 * 1024;
++    static constexpr int64_t LIMIT = 24LL * 1024 * 1024;
++    static constexpr int64_t PER_IMAGE = 2LL * 1024 * 1024;
+ 
+     static std::shared_ptr<PickerImageReservation> acquire()
+     {
+diff --git a/src/messages/Image.hpp b/src/messages/Image.hpp
+index 72cf360..635fc94 100644
+--- a/src/messages/Image.hpp
++++ b/src/messages/Image.hpp
+@@ -93,7 +93,7 @@ class Image : public std::enable_shared_from_this<Image>
+ {
+ public:
+ 
+-    static constexpr int maxBytesRam = 20 * 1024 * 1024;
++    static constexpr int maxBytesRam = 8 * 1024 * 1024;
+ 
+     ~Image();
+ 
+diff --git a/src/providers/twitch/TwitchIrcServer.cpp b/src/providers/twitch/TwitchIrcServer.cpp
+index 0f3355a..aaf6c22 100644
+--- a/src/providers/twitch/TwitchIrcServer.cpp
++++ b/src/providers/twitch/TwitchIrcServer.cpp
+@@ -9,6 +9,7 @@
+ #include "controllers/accounts/AccountController.hpp"
+ #include "messages/Message.hpp"
+ #include "messages/MessageBuilder.hpp"
++#include "messages/MessageElement.hpp"
+ #include "providers/bttv/BttvEmotes.hpp"
+ #include "providers/bttv/BttvLiveUpdates.hpp"
+ #include "providers/bttv/liveupdates/BttvLiveUpdateMessages.hpp"
+@@ -223,6 +224,7 @@ TwitchIrcServer::TwitchIrcServer()
+     : whispersChannel(new Channel("/whispers", Channel::Type::TwitchWhispers))
+     , mentionsChannel(new Channel("/mentions", Channel::Type::TwitchMentions))
+     , liveChannel(new Channel("/live", Channel::Type::TwitchLive))
++    , liveFollowingChannel(new Channel("/livern", Channel::Type::Misc))
+     , automodChannel(new Channel("/automod", Channel::Type::TwitchAutomod))
+     , watchingChannel(Channel::getEmpty(), Channel::Type::TwitchWatching)
+     , readConnectionMode_(getSettings()->twitchReadConnectionMode.getEnum())
+@@ -351,9 +353,22 @@ void TwitchIrcServer::initialize()
+                                                ConnectionType::Write);
+                     this->refreshModeratedChannels();
+                 }
++                if (this->liveFollowingActive_)
++                {
++                    this->refreshLiveFollowing(true);
++                }
+             });
+         });
+ 
++    this->liveFollowingTimer_.setInterval(std::chrono::seconds(60));
++    QObject::connect(&this->liveFollowingTimer_, &QTimer::timeout, this,
++                     [this] {
++                         if (this->liveFollowingActive_)
++                         {
++                             this->refreshLiveFollowing(false);
++                         }
++                     });
++
+     this->signalHolder.managedConnect(
+         getApp()->getTwitchPubSub()->pointReward.redeemed, [this](auto &data) {
+             QString channelId = data.value("channel_id").toString();
+@@ -1297,6 +1312,22 @@ std::shared_ptr<Channel> TwitchIrcServer::getCustomChannel(
+         return this->liveChannel;
+     }
+ 
++    if (channelName == "/livern" || channelName == "/following")
++    {
++        if (!this->liveFollowingActive_)
++        {
++            this->liveFollowingActive_ = true;
++            postToThread([this] {
++                if (!this->liveFollowingTimer_.isActive())
++                {
++                    this->liveFollowingTimer_.start();
++                }
++                this->refreshLiveFollowing(true);
++            });
++        }
++        return this->liveFollowingChannel;
++    }
++
+     if (channelName == "/automod")
+     {
+         return this->automodChannel;
+@@ -1420,9 +1451,154 @@ void TwitchIrcServer::forEachChannelAndSpecialChannels(
+     func(this->whispersChannel);
+     func(this->mentionsChannel);
+     func(this->liveChannel);
++    func(this->liveFollowingChannel);
+     func(this->automodChannel);
+ }
+ 
++void TwitchIrcServer::refreshLiveFollowing(bool force)
++{
++    assertInGuiThread();
++
++    auto currentAccount = getApp()->getAccounts()->twitch.getCurrent();
++    if (!currentAccount || currentAccount->isAnon() ||
++        currentAccount->getUserId().isEmpty())
++    {
++        const QString anonKey = QStringLiteral("__anon__");
++        if (force || this->lastLiveFollowingKey_ != anonKey)
++        {
++            this->lastLiveFollowingKey_ = anonKey;
++            this->liveFollowingChannel->clearMessages();
++            this->liveFollowingChannel->addSystemMessage(QStringLiteral(
++                "Log in to a Twitch account to see followed live streams."));
++        }
++        return;
++    }
++
++    getHelix()->fetchFollowedStreams(
++        currentAccount->getUserId(),
++        [this, force](const std::vector<HelixStream> &streams) {
++            postToThread([this, force, streams] {
++                if (isAppAboutToQuit())
++                {
++                    return;
++                }
++
++                QString key;
++                key.reserve(static_cast<qsizetype>(streams.size()) * 48);
++                for (const auto &s : streams)
++                {
++                    key.append(s.userId);
++                    key.append(u'|');
++                    key.append(s.gameName);
++                    key.append(u'|');
++                    key.append(s.title);
++                    key.append(u'\n');
++                }
++                if (!force && key == this->lastLiveFollowingKey_)
++                {
++                    return;
++                }
++                this->lastLiveFollowingKey_ = key;
++
++                this->liveFollowingChannel->clearMessages();
++                if (streams.empty())
++                {
++                    this->liveFollowingChannel->addSystemMessage(QStringLiteral(
++                        "No followed channels are live right now."));
++                    return;
++                }
++
++                this->liveFollowingChannel->addSystemMessage(
++                    QStringLiteral("Followed channels live right now (%1):")
++                        .arg(streams.size()));
++
++                const auto nameMode =
++                    getSettings()->usernameDisplayMode.getEnum();
++                const bool showTitle =
++                    getSettings()->showTitleInLiveMessage.getValue();
++
++                for (const auto &s : streams)
++                {
++                    HelixMinimalUser u;
++                    u.id = s.userId;
++                    u.login = s.userLogin;
++                    u.displayName = s.userName;
++                    const auto channelName = u.formatted(nameMode);
++
++                    MessageBuilder builder;
++                    builder.emplace<TimestampElement>();
++                    builder.emplace<MentionElement>(
++                        channelName, s.userLogin, MessageColor::Text,
++                        MessageColor::Text, MessageElementFlag::Username);
++
++                    const QString viewers =
++                        s.viewerCount >= 1000
++                            ? QStringLiteral("%1k").arg(
++                                  static_cast<double>(s.viewerCount) / 1000.0,
++                                  0, 'f', 1)
++                            : QString::number(s.viewerCount);
++
++                    QString meta;
++                    if (!s.gameName.isEmpty())
++                    {
++                        meta = QStringLiteral("is live (%1, %2)")
++                                   .arg(s.gameName, viewers);
++                    }
++                    else
++                    {
++                        meta = QStringLiteral("is live (%1)").arg(viewers);
++                    }
++
++                    QString plainText;
++                    if (showTitle && !s.title.isEmpty())
++                    {
++                        builder.emplace<TextElement>(
++                            meta + QStringLiteral(":"),
++                            MessageElementFlag::Text, MessageColor::Text);
++                        builder.emplace<TextElement>(
++                            s.title, MessageElementFlag::Text,
++                            MessageColor::Text);
++                        plainText = QStringLiteral("%1 %2: %3")
++                                        .arg(channelName, meta, s.title);
++                    }
++                    else
++                    {
++                        builder.emplace<TextElement>(
++                            meta, MessageElementFlag::Text, MessageColor::Text);
++                        plainText =
++                            QStringLiteral("%1 %2").arg(channelName, meta);
++                    }
++
++                    builder.message().messageText = plainText;
++                    builder.message().searchText = plainText;
++                    builder.message().id = s.userId;
++                    builder.message().flags.set(MessageFlag::System);
++                    builder.message().flags.set(
++                        MessageFlag::DoNotTriggerNotification);
++
++                    this->liveFollowingChannel->addMessage(
++                        builder.release(), MessageContext::Original);
++                }
++            });
++        },
++        [this] {
++            postToThread([this] {
++                if (isAppAboutToQuit() || !this->lastLiveFollowingKey_.isEmpty())
++                {
++                    return;
++                }
++                // Retry once after 3s in case Helix OAuth finished initializing right after startup
++                QTimer::singleShot(3000, this, [this] {
++                    if (!isAppAboutToQuit() && this->liveFollowingActive_ &&
++                        this->lastLiveFollowingKey_.isEmpty())
++                    {
++                        this->refreshLiveFollowing(true);
++                    }
++                });
++            });
++        });
++}
++
+ std::shared_ptr<Channel> TwitchIrcServer::getChannelOrEmptyByID(
+     const QString &channelId)
+ {
+diff --git a/src/providers/twitch/TwitchIrcServer.hpp b/src/providers/twitch/TwitchIrcServer.hpp
+index 9843877..a7362fe 100644
+--- a/src/providers/twitch/TwitchIrcServer.hpp
++++ b/src/providers/twitch/TwitchIrcServer.hpp
+@@ -170,6 +170,7 @@ private:
+     const ChannelPtr whispersChannel;
+     const ChannelPtr mentionsChannel;
+     const ChannelPtr liveChannel;
++    const ChannelPtr liveFollowingChannel;
+     const ChannelPtr automodChannel;
+     IndirectChannel watchingChannel;
+ 
+@@ -222,6 +223,7 @@ private:
+     void configureAnonymousConnection(IrcConnection *connection);
+     RatelimitBucket *joinBucket(bool anonymous, const QString &name);
+     void refreshModeratedChannels();
++    void refreshLiveFollowing(bool force = false);
+ 
+     void onMessageSendRequested(const std::shared_ptr<TwitchChannel> &channel,
+                                 const QString &message, bool &sent);
+@@ -267,6 +269,9 @@ private:
+     QTimer anonymousJoinRetryTimer_;
+ 
+     QTimer reconnectTimer_;
++    QTimer liveFollowingTimer_;
++    bool liveFollowingActive_ = false;
++    QString lastLiveFollowingKey_;
+     int falloffCounter_ = 1;
+ 
+     std::mutex connectionMutex_;
+diff --git a/src/providers/twitch/api/Helix.cpp b/src/providers/twitch/api/Helix.cpp
+index b9d4d4c..494acea 100644
+--- a/src/providers/twitch/api/Helix.cpp
++++ b/src/providers/twitch/api/Helix.cpp
+@@ -3401,6 +3401,73 @@ void Helix::getFollowedChannel(
+         .execute();
+ }
+ 
++void Helix::fetchFollowedStreams(
++    QString userId, ResultCallback<std::vector<HelixStream>> successCallback,
++    HelixFailureCallback failureCallback)
++{
++    auto acc = std::make_shared<std::vector<HelixStream>>();
++    auto fetchPage = std::make_shared<std::function<void(QString, int)>>();
++    std::weak_ptr<std::function<void(QString, int)>> weakFetch = fetchPage;
++    *fetchPage = [this, userId = std::move(userId), acc,
++                  successCallback = std::move(successCallback),
++                  failureCallback = std::move(failureCallback),
++                  weakFetch](QString cursor, int page) {
++        QUrlQuery urlQuery;
++        urlQuery.addQueryItem("user_id", userId);
++        urlQuery.addQueryItem("first", "100");
++        if (!cursor.isEmpty())
++        {
++            urlQuery.addQueryItem("after", cursor);
++        }
++
++        // Hold fetchPage alive ONLY for the duration of this active HTTP request (breaks self-cycle!)
++        auto keepAlive = weakFetch.lock();
++        this->makeGet("streams/followed", urlQuery)
++            .onSuccess([acc, successCallback, failureCallback, keepAlive,
++                        page](auto result) {
++                auto root = result.parseJson();
++                auto data = root.value("data");
++                if (!data.isArray())
++                {
++                    if (failureCallback)
++                    {
++                        failureCallback();
++                    }
++                    return;
++                }
++
++                for (const auto &jsonStream : data.toArray())
++                {
++                    acc->emplace_back(jsonStream.toObject());
++                }
++
++                const auto nextCursor = root.value("pagination")
++                                            .toObject()
++                                            .value("cursor")
++                                            .toString();
++                if (!nextCursor.isEmpty() && page < 5 && keepAlive)
++                {
++                    (*keepAlive)(nextCursor, page + 1);
++                    return;
++                }
++
++                if (successCallback)
++                {
++                    successCallback(*acc);
++                }
++            })
++            .onError([failureCallback](auto) {
++                if (failureCallback)
++                {
++                    failureCallback();
++                }
++            })
++            .execute();
++    };
++
++    (*fetchPage)(QString(), 0);
++}
++
+ void Helix::createPoll(QString broadcasterID, QString title,
+                        QStringList choices, const std::chrono::seconds duration,
+                        const int pointsPerVote,
+diff --git a/src/providers/twitch/api/Helix.hpp b/src/providers/twitch/api/Helix.hpp
+index 793e575..f4b2b8d 100644
+--- a/src/providers/twitch/api/Helix.hpp
++++ b/src/providers/twitch/api/Helix.hpp
+@@ -1050,6 +1050,18 @@ public:
+         ResultCallback<std::optional<HelixFollowedChannel>> successCallback,
+         FailureCallback<QString> failureCallback) = 0;
+ 
++    virtual void fetchFollowedStreams(
++        QString userId, ResultCallback<std::vector<HelixStream>> successCallback,
++        HelixFailureCallback failureCallback)
++    {
++        (void)userId;
++        (void)successCallback;
++        if (failureCallback)
++        {
++            failureCallback();
++        }
++    }
++
+     virtual void createPoll(QString broadcasterID, QString title,
+                             QStringList choices, std::chrono::seconds duration,
+                             int pointsPerVote, ResultCallback<> successCallback,
+@@ -1413,6 +1425,10 @@ public:
+         ResultCallback<std::optional<HelixFollowedChannel>> successCallback,
+         FailureCallback<QString> failureCallback) final;
+ 
++    void fetchFollowedStreams(
++        QString userId, ResultCallback<std::vector<HelixStream>> successCallback,
++        HelixFailureCallback failureCallback) final;
++
+     void createPoll(QString broadcasterID, QString title, QStringList choices,
+                     std::chrono::seconds duration, int pointsPerVote,
+                     ResultCallback<> successCallback,
+diff --git a/src/singletons/Settings.hpp b/src/singletons/Settings.hpp
+index 97944dc..82264a2 100644
+--- a/src/singletons/Settings.hpp
++++ b/src/singletons/Settings.hpp
+@@ -1493,6 +1493,38 @@ public:
+     BoolSetting continuousSplitBackground = {
+         "/moltorino/appearance/continuousSplitBackground", false};
+ 
++    // Built-in Rust LL-HLS Stream Dock settings
++    BoolSetting moltorinoStreamDockMiddleClick = {
++        "/moltorino/streamDock/middleClickSplit", true};
++    BoolSetting moltorinoStreamDockMiddleClickTab = {
++        "/moltorino/streamDock/middleClickTab", false};
++    QStringSetting moltorinoStreamDockMode = {
++        "/moltorino/streamDock/dockMode", "right"};
++    QStringSetting moltorinoStreamDockLayout = {
++        "/moltorino/streamDock/layoutMode", "grid"};
++    IntSetting moltorinoStreamDockWidth = {
++        "/moltorino/streamDock/width", 640};
++    IntSetting moltorinoStreamDockHeight = {
++        "/moltorino/streamDock/height", 390};
++    BoolSetting moltorinoStreamDockMatchHeight = {
++        "/moltorino/streamDock/matchHeight", false};
++    IntSetting moltorinoStreamDockVolume = {
++        "/moltorino/streamDock/defaultVolume", 20};
++    BoolSetting moltorinoStreamDockMuted = {
++        "/moltorino/streamDock/muted", false};
++    IntSetting moltorinoStreamDockBrightness = {
++        "/moltorino/streamDock/brightness", 100};
++    BoolSetting moltorinoStreamDockAutoMuteExtra = {
++        "/moltorino/streamDock/autoMuteExtra", true};
++    QStringSetting moltorinoStreamDockQuality = {
++        "/moltorino/streamDock/defaultQuality", "best"};
++    BoolSetting moltorinoStreamDockCatchup = {
++        "/moltorino/streamDock/lowLatencyCatchup", true};
++    IntSetting moltorinoStreamDockBackend = {
++        "/moltorino/streamDock/backend", 0};
++    BoolSetting moltorinoStreamDockAlwaysOnTop = {
++        "/moltorino/streamDock/alwaysOnTop", false};
++
+     ChatterinoSetting<QStringList> disabledEmoteModifiers = {
+         "/emotes/disabledModifiers", {}};
+     bool isEmoteModifierEnabled(const QString &name) const;
+diff --git a/src/singletons/WindowManager.cpp b/src/singletons/WindowManager.cpp
+index cc57e45..789cc5f 100644
+--- a/src/singletons/WindowManager.cpp
++++ b/src/singletons/WindowManager.cpp
+@@ -997,8 +997,8 @@ void WindowManager::save()
+             windowObj.insert("state", "minimized");
+         }
+ 
+-        // window geometry
+-        auto rect = window->getBounds();
++        // window geometry (saves chat-only bounds even if stream pane is open)
++        auto rect = window->getLayoutBounds();
+ 
+         windowObj.insert("x", rect.x());
+         windowObj.insert("y", rect.y());
+@@ -1370,6 +1370,25 @@ IndirectChannel WindowManager::decodeChannel(const SplitDescriptor &descriptor)
+     return descriptor.decodeChannel();
+ }
+ 
++void WindowManager::openInStreamDock(const QString &displayName,
++                                     const QString &targetUrl)
++{
++    assertInGuiThread();
++    if (this->mainWindow_)
++    {
++        this->mainWindow_->openInStreamDock(displayName, targetUrl);
++    }
++}
++
++void WindowManager::toggleStreamDock()
++{
++    assertInGuiThread();
++    if (this->mainWindow_)
++    {
++        this->mainWindow_->toggleStreamDock();
++    }
++}
++
+ void WindowManager::closeAll()
+ {
+     assertInGuiThread();
+@@ -1377,6 +1396,11 @@ void WindowManager::closeAll()
+     qCDebug(chatterinoWindowmanager) << "Shutting down (closing windows)";
+     this->shuttingDown_ = true;
+ 
++    if (this->mainWindow_)
++    {
++        this->mainWindow_->closeStreamDock();
++    }
++
+     for (Window *window : this->windows_)
+     {
+         closeWindowsRecursive(window);
+diff --git a/src/singletons/WindowManager.hpp b/src/singletons/WindowManager.hpp
+index 14933f2..ac760c0 100644
+--- a/src/singletons/WindowManager.hpp
++++ b/src/singletons/WindowManager.hpp
+@@ -129,6 +129,9 @@ public:
+ 
+     void toggleAllOverlayInertia();
+ 
++    void openInStreamDock(const QString &displayName, const QString &targetUrl);
++    void toggleStreamDock();
++
+     std::set<QString> getVisibleChannelNames() const;
+     bool shouldSuppressTabGroupAlerts(const Channel *channel) const;
+     std::span<Window *const> windows() const;
+diff --git a/src/singletons/helper/GifTimer.cpp b/src/singletons/helper/GifTimer.cpp
+index fe023a0..ba327a0 100644
+--- a/src/singletons/helper/GifTimer.cpp
++++ b/src/singletons/helper/GifTimer.cpp
+@@ -8,8 +8,10 @@
+ #include "messages/Image.hpp"
+ #include "singletons/Settings.hpp"
+ #include "singletons/WindowManager.hpp"
++#include "util/DebugCount.hpp"
+ 
+ #include <QApplication>
++#include <QWidget>
+ 
+ namespace chatterino {
+ 
+@@ -68,7 +70,10 @@ void GIFTimer::initialize()
+         {
+             getApp()->getWindows()->repaintTwitchGifs();
+         }
+-        getApp()->getWindows()->repaintGifEmotes();
++        if (DebugCount::get(DebugObject::AnimatedImage) > 0)
++        {
++            getApp()->getWindows()->repaintGifEmotes();
++        }
+     });
+ }
+ 
+@@ -79,6 +84,24 @@ bool GIFTimer::shouldAnimate() const
+         return false;
+     }
+ 
++    if (this->openOverlayWindows_ == 0)
++    {
++        // Skip 50 Hz GIF repaint work completely when all Moltorino windows are minimized/hidden!
++        bool anyVisible = false;
++        for (const QWidget *w : QApplication::topLevelWidgets())
++        {
++            if (w != nullptr && w->isVisible() && !w->isMinimized())
++            {
++                anyVisible = true;
++                break;
++            }
++        }
++        if (!anyVisible)
++        {
++            return false;
++        }
++    }
++
+     return !getSettings()->animationsWhenFocused ||
+            this->openOverlayWindows_ != 0 ||
+            QApplication::activeWindow() != nullptr;
+diff --git a/src/util/MemoryReclaimer.cpp b/src/util/MemoryReclaimer.cpp
+index 5653be0..fc0b890 100644
+--- a/src/util/MemoryReclaimer.cpp
++++ b/src/util/MemoryReclaimer.cpp
+@@ -175,7 +175,8 @@ detail::MemoryReliefCoordinator &memoryReliefCoordinator()
+ 
+ void requestMemoryPressureRelief()
+ {
+-#if (defined(Q_OS_LINUX) && defined(__GLIBC__)) || defined(Q_OS_MACOS)
++#if (defined(Q_OS_WIN) && defined(_MSC_VER)) || \
++    (defined(Q_OS_LINUX) && defined(__GLIBC__)) || defined(Q_OS_MACOS)
+     auto *application = QCoreApplication::instance();
+     if (application == nullptr || QCoreApplication::closingDown())
+     {
+diff --git a/src/widgets/MoltoEngineApi.hpp b/src/widgets/MoltoEngineApi.hpp
+new file mode 100644
+index 0000000..500e747
+--- /dev/null
++++ b/src/widgets/MoltoEngineApi.hpp
+@@ -0,0 +1,172 @@
++// SPDX-FileCopyrightText: 2026 Contributors to Moltorino
++// SPDX-License-Identifier: MIT
++
++#pragma once
++
++#include <QCoreApplication>
++#include <QDir>
++#include <QLibrary>
++#include <QString>
++
++#include <cstddef>
++#include <cstdint>
++
++namespace chatterino {
++
++struct MoltoPlayer;
++
++struct MoltoTelemetry {
++    int32_t width{0};
++    int32_t height{0};
++    float fps{0.0F};
++    uint32_t latencyMs{0};
++    int32_t isLive{0};
++    char quality[32]{};
++    char status[48]{};
++};
++
++class MoltoEngineApi
++{
++public:
++    using InitFn = int32_t (*)(const char *dllSearchDir);
++    using TrimMemoryFn = void (*)();
++    using CreateFn = MoltoPlayer *(*)(int64_t hwnd, const char *channelOrUrl,
++                                      const char *quality, double volume,
++                                      int32_t muted, int32_t hwdec,
++                                      int32_t backend);
++    using DestroyFn = void (*)(MoltoPlayer *p);
++    using SetVolumeFn = void (*)(MoltoPlayer *p, double vol);
++    using SetMuteFn = void (*)(MoltoPlayer *p, int32_t muted);
++    using SetPausedFn = void (*)(MoltoPlayer *p, int32_t paused);
++    using SetHwdecFn = void (*)(MoltoPlayer *p, int32_t enabled);
++    using SetBrightnessFn = void (*)(MoltoPlayer *p, double brightness);
++    using SetHwndFn = void (*)(MoltoPlayer *p, int64_t hwnd);
++    using IsNativeFn = int32_t (*)(MoltoPlayer *p);
++    using ReloadFn = void (*)(MoltoPlayer *p, const char *quality,
++                              int32_t backend);
++    using CycleQualityFn = int32_t (*)(MoltoPlayer *p, int32_t backend,
++                                       char *outBuf, size_t outLen);
++    using TickFn = void (*)(MoltoPlayer *p, int32_t autoCatchup,
++                            MoltoTelemetry *out);
++
++    static MoltoEngineApi &instance()
++    {
++        static MoltoEngineApi api;
++        return api;
++    }
++
++    bool ensureLoaded()
++    {
++        if (this->loaded_)
++        {
++            return true;
++        }
++        if (this->attempted_)
++        {
++            return false;
++        }
++        this->attempted_ = true;
++
++        const QString appDir = QCoreApplication::applicationDirPath();
++        const QStringList candidates = {
++            QDir(appDir).filePath(QStringLiteral("molto_engine.dll")),
++            QDir(appDir).filePath(
++                QStringLiteral("support/media/molto_engine.dll")),
++            QStringLiteral("molto_engine"),
++        };
++
++        for (const auto &path : candidates)
++        {
++            this->lib_.setFileName(path);
++            if (this->lib_.load())
++            {
++                break;
++            }
++        }
++
++        if (!this->lib_.isLoaded())
++        {
++            this->lastError_ = this->lib_.errorString();
++            return false;
++        }
++
++        this->init =
++            reinterpret_cast<InitFn>(this->lib_.resolve("molto_engine_init"));
++        this->trimMemory = reinterpret_cast<TrimMemoryFn>(
++            this->lib_.resolve("molto_engine_trim_memory"));
++        this->create = reinterpret_cast<CreateFn>(
++            this->lib_.resolve("molto_player_create"));
++        this->destroy = reinterpret_cast<DestroyFn>(
++            this->lib_.resolve("molto_player_destroy"));
++        this->setVolume = reinterpret_cast<SetVolumeFn>(
++            this->lib_.resolve("molto_player_set_volume"));
++        this->setMute = reinterpret_cast<SetMuteFn>(
++            this->lib_.resolve("molto_player_set_mute"));
++        this->setPaused = reinterpret_cast<SetPausedFn>(
++            this->lib_.resolve("molto_player_set_paused"));
++        this->setHwdec = reinterpret_cast<SetHwdecFn>(
++            this->lib_.resolve("molto_player_set_hwdec"));
++        this->setBrightness = reinterpret_cast<SetBrightnessFn>(
++            this->lib_.resolve("molto_player_set_brightness"));
++        this->setHwnd = reinterpret_cast<SetHwndFn>(
++            this->lib_.resolve("molto_player_set_hwnd"));
++        this->isNative = reinterpret_cast<IsNativeFn>(
++            this->lib_.resolve("molto_player_is_native"));
++        this->reload = reinterpret_cast<ReloadFn>(
++            this->lib_.resolve("molto_player_reload"));
++        this->cycleQuality = reinterpret_cast<CycleQualityFn>(
++            this->lib_.resolve("molto_player_cycle_quality"));
++        this->tick =
++            reinterpret_cast<TickFn>(this->lib_.resolve("molto_player_tick"));
++
++        if (!this->init || !this->create || !this->destroy ||
++            !this->setVolume || !this->setMute || !this->setPaused ||
++            !this->setHwdec || !this->reload || !this->cycleQuality ||
++            !this->tick)
++        {
++            this->lastError_ = QStringLiteral("Missing symbols in molto_engine.dll");
++            return false;
++        }
++
++        const QByteArray dirUtf8 = appDir.toUtf8();
++        if (this->init(dirUtf8.constData()) == 0)
++        {
++            this->lastError_ = QStringLiteral(
++                "Native D3D11VA stream engine could not be initialized");
++            return false;
++        }
++
++        this->loaded_ = true;
++        return true;
++    }
++
++    const QString &lastError() const
++    {
++        return this->lastError_;
++    }
++
++    InitFn init = nullptr;
++    TrimMemoryFn trimMemory = nullptr;
++    CreateFn create = nullptr;
++    DestroyFn destroy = nullptr;
++    SetVolumeFn setVolume = nullptr;
++    SetMuteFn setMute = nullptr;
++    SetPausedFn setPaused = nullptr;
++    SetHwdecFn setHwdec = nullptr;
++    SetBrightnessFn setBrightness = nullptr;
++    SetHwndFn setHwnd = nullptr;
++    IsNativeFn isNative = nullptr;
++    ReloadFn reload = nullptr;
++    CycleQualityFn cycleQuality = nullptr;
++    TickFn tick = nullptr;
++
++private:
++    MoltoEngineApi() = default;
++
++    QLibrary lib_;
++    bool attempted_ = false;
++    bool loaded_ = false;
++    QString lastError_;
++};
++
++}  // namespace chatterino
+diff --git a/src/widgets/StreamDockWindow.cpp b/src/widgets/StreamDockWindow.cpp
+new file mode 100644
+index 0000000..281dec5
+--- /dev/null
++++ b/src/widgets/StreamDockWindow.cpp
+@@ -0,0 +1,1855 @@
++// SPDX-FileCopyrightText: 2026 Contributors to Moltorino
++// SPDX-License-Identifier: MIT
++
++#include "widgets/StreamDockWindow.hpp"
++
++#include "Application.hpp"
++#include "singletons/Settings.hpp"
++#include "singletons/Theme.hpp"
++#include "util/MemoryReclaimer.hpp"
++#include "widgets/Window.hpp"
++
++#include <QContextMenuEvent>
++#include <QEvent>
++#include <QMenu>
++#include <QMouseEvent>
++#include <QPalette>
++#include <QResizeEvent>
++#include <QScrollArea>
++#include <QSplitter>
++#include <QWheelEvent>
++
++#ifdef Q_OS_WIN
++#    ifndef WIN32_LEAN_AND_MEAN
++#        define WIN32_LEAN_AND_MEAN
++#    endif
++#    ifndef NOMINMAX
++#        define NOMINMAX
++#    endif
++#    include <windows.h>
++#endif
++
++#include <algorithm>
++#include <cmath>
++
++namespace chatterino {
++
++namespace {
++
++QString shortQuality(const QString &q)
++{
++    const QString low = q.toLower();
++    if (low.contains("source") || low == "chunked" || low == "best")
++    {
++        return QStringLiteral("SRC");
++    }
++    if (low.contains("1440"))
++    {
++        return QStringLiteral("1440p");
++    }
++    if (low.contains("1080"))
++    {
++        return QStringLiteral("1080p");
++    }
++    if (low.contains("936"))
++    {
++        return QStringLiteral("936p");
++    }
++    if (low.contains("720"))
++    {
++        return QStringLiteral("720p");
++    }
++    if (low.contains("480"))
++    {
++        return QStringLiteral("480p");
++    }
++    if (low.contains("360"))
++    {
++        return QStringLiteral("360p");
++    }
++    if (low.contains("audio"))
++    {
++        return QStringLiteral("AUD");
++    }
++    return q.left(5);
++}
++
++QString normalizeDockMode(const QString &mode)
++{
++    if (mode == "left" || mode == "top" || mode == "bottom" || mode == "right")
++    {
++        return mode;
++    }
++    return QStringLiteral("right");
++}
++
++QString dockLabel(const QString &mode)
++{
++    const QString m = normalizeDockMode(mode);
++    if (m == "left")
++    {
++        return QStringLiteral("Left");
++    }
++    if (m == "top")
++    {
++        return QStringLiteral("Top");
++    }
++    if (m == "bottom")
++    {
++        return QStringLiteral("Bottom");
++    }
++    return QStringLiteral("Right");
++}
++
++QString layoutLabel(const QString &mode)
++{
++    if (mode == "stack")
++    {
++        return QStringLiteral("Stack");
++    }
++    if (mode == "row")
++    {
++        return QStringLiteral("Row");
++    }
++    if (mode == "tabs")
++    {
++        return QStringLiteral("Tabs");
++    }
++    return QStringLiteral("Grid");
++}
++
++}  // namespace
++
++// =============================================================================
++// StreamVideoSurface
++// =============================================================================
++
++StreamVideoSurface::StreamVideoSurface(QWidget *parent)
++    : QWidget(parent)
++{
++    this->setAttribute(Qt::WA_NativeWindow, true);
++    this->setAttribute(Qt::WA_DontCreateNativeAncestors, true);
++    this->setAttribute(Qt::WA_PaintOnScreen, true);
++    this->setAttribute(Qt::WA_OpaquePaintEvent, true);
++    this->setAttribute(Qt::WA_NoSystemBackground, true);
++    this->setFocusPolicy(Qt::NoFocus);
++    this->setMouseTracking(true);
++    QPalette pal = this->palette();
++    pal.setColor(QPalette::Window, QColor(8, 7, 7));
++    this->setPalette(pal);
++    this->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
++    this->setMinimumSize(96, 54);
++}
++
++void StreamVideoSurface::paintEvent(QPaintEvent * /*event*/)
++{
++    // Rendered directly via D3D11 DXGI swapchain; never paint with Qt.
++}
++
++void StreamVideoSurface::syncNativeGeometry()
++{
++#ifdef Q_OS_WIN
++    if (!this->isVisible())
++    {
++        return;
++    }
++    const WId wid = this->internalWinId();
++    if (wid == 0)
++    {
++        return;
++    }
++    QWidget *top = this->window();
++    if (top == nullptr)
++    {
++        return;
++    }
++    HWND hwnd = reinterpret_cast<HWND>(wid);
++    HWND parentHwnd = GetParent(hwnd);
++    if (parentHwnd == nullptr)
++    {
++        return;
++    }
++    const qreal dpr = this->devicePixelRatioF();
++    const QPoint topLeft = this->mapTo(top, QPoint(0, 0));
++    const int targetX = static_cast<int>(std::lround(topLeft.x() * dpr));
++    const int targetY = static_cast<int>(std::lround(topLeft.y() * dpr));
++    const int targetW = std::max(1, static_cast<int>(std::lround(this->width() * dpr)));
++    const int targetH = std::max(1, static_cast<int>(std::lround(this->height() * dpr)));
++
++    RECT wr{};
++    if (!GetWindowRect(hwnd, &wr))
++    {
++        return;
++    }
++    POINT pt{wr.left, wr.top};
++    ScreenToClient(parentHwnd, &pt);
++    const int curW = wr.right - wr.left;
++    const int curH = wr.bottom - wr.top;
++    if (std::abs(pt.x - targetX) > 2 || std::abs(pt.y - targetY) > 2 ||
++        std::abs(curW - targetW) > 2 || std::abs(curH - targetH) > 2)
++    {
++        SetWindowPos(hwnd, nullptr, targetX, targetY, targetW, targetH,
++                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
++    }
++#endif
++}
++
++void StreamVideoSurface::wheelEvent(QWheelEvent *event)
++{
++    const int dy = event->angleDelta().y();
++    if (dy != 0)
++    {
++        Q_EMIT this->wheelDelta(dy > 0 ? 5 : -5);
++        event->accept();
++        return;
++    }
++    QWidget::wheelEvent(event);
++}
++
++void StreamVideoSurface::mouseDoubleClickEvent(QMouseEvent *event)
++{
++    if (event->button() == Qt::LeftButton)
++    {
++        Q_EMIT this->doubleClicked();
++        event->accept();
++        return;
++    }
++    QWidget::mouseDoubleClickEvent(event);
++}
++
++bool StreamVideoSurface::event(QEvent *event)
++{
++    const bool res = QWidget::event(event);
++    switch (event->type())
++    {
++        case QEvent::WinIdChange:
++            if (const WId wid = this->internalWinId(); wid != 0)
++            {
++                Q_EMIT this->winIdChanged(static_cast<int64_t>(wid));
++                this->syncNativeGeometry();
++            }
++            break;
++        case QEvent::Show:
++        case QEvent::Move:
++        case QEvent::Resize:
++            this->syncNativeGeometry();
++            break;
++        default:
++            break;
++    }
++    return res;
++}
++
++void StreamVideoSurface::contextMenuEvent(QContextMenuEvent *event)
++{
++    Q_EMIT this->contextMenuRequested(event->globalPos());
++    event->accept();
++}
++
++// =============================================================================
++// StreamTileWidget
++// =============================================================================
++
++StreamTileWidget::StreamTileWidget(const QString &displayName,
++                                   const QString &targetUrl, double volume,
++                                   bool muted, const QString &quality,
++                                   int backend, QWidget *parent)
++    : QWidget(parent)
++    , displayName_(displayName)
++    , targetUrl_(targetUrl)
++    , desiredQuality_(quality.isEmpty() ? QStringLiteral("best") : quality)
++    , volume_(std::clamp(volume, 0.0, 100.0))
++    , muted_(muted)
++    , backend_(backend)
++{
++    this->setFocusPolicy(Qt::NoFocus);
++    this->setMouseTracking(true);
++    auto *root = new QVBoxLayout(this);
++    root->setContentsMargins(0, 0, 0, 0);
++    root->setSpacing(0);
++
++    // Moltorino-style split header bar at the top of each stream tile
++    this->barWidget_ = new QWidget(this);
++    this->barWidget_->setFixedHeight(26);
++    auto *bar = new QHBoxLayout(this->barWidget_);
++    bar->setContentsMargins(6, 2, 4, 2);
++    bar->setSpacing(4);
++
++    this->liveDot_ = new QLabel(QStringLiteral("●"), this->barWidget_);
++    this->liveDot_->setFixedWidth(10);
++    bar->addWidget(this->liveDot_);
++
++    this->titleLabel_ = new QLabel(this->displayName_, this->barWidget_);
++    this->titleLabel_->setSizePolicy(QSizePolicy::Ignored,
++                                     QSizePolicy::Preferred);
++    bar->addWidget(this->titleLabel_, 1);
++
++    this->muteBtn_ = new QPushButton(this->barWidget_);
++    this->muteBtn_->setFixedSize(28, 20);
++    this->muteBtn_->setToolTip(QStringLiteral("Mute / Unmute"));
++    bar->addWidget(this->muteBtn_);
++
++    this->volSlider_ = new QSlider(Qt::Horizontal, this->barWidget_);
++    this->volSlider_->setRange(0, 100);
++    this->volSlider_->setValue(static_cast<int>(std::round(this->volume_)));
++    this->volSlider_->setFixedWidth(64);
++    this->volSlider_->setToolTip(
++        QStringLiteral("Volume (scroll wheel over video also works)"));
++    bar->addWidget(this->volSlider_);
++
++    this->qualityBtn_ = new QPushButton(shortQuality(this->desiredQuality_),
++                                        this->barWidget_);
++    this->qualityBtn_->setFixedSize(42, 20);
++    this->qualityBtn_->setToolTip(QStringLiteral("Cycle stream quality"));
++    bar->addWidget(this->qualityBtn_);
++
++    this->syncBtn_ = new QPushButton(QStringLiteral("Live"), this->barWidget_);
++    this->syncBtn_->setFixedSize(32, 20);
++    this->syncBtn_->setToolTip(QStringLiteral("Jump to live edge"));
++    bar->addWidget(this->syncBtn_);
++
++    this->pauseBtn_ = new QPushButton(QStringLiteral("||"), this->barWidget_);
++    this->pauseBtn_->setFixedSize(22, 20);
++    this->pauseBtn_->setToolTip(QStringLiteral("Pause / Resume"));
++    bar->addWidget(this->pauseBtn_);
++
++    this->soloBtn_ = new QPushButton(QStringLiteral("Max"), this->barWidget_);
++    this->soloBtn_->setFixedSize(30, 20);
++    this->soloBtn_->setToolTip(QStringLiteral("Solo / Expand stream"));
++    this->soloBtn_->setVisible(false);
++    bar->addWidget(this->soloBtn_);
++
++    this->closeBtn_ = new QPushButton(QStringLiteral("×"), this->barWidget_);
++    this->closeBtn_->setFixedSize(20, 20);
++    this->closeBtn_->setToolTip(QStringLiteral("Close stream"));
++    bar->addWidget(this->closeBtn_);
++
++    root->addWidget(this->barWidget_, 0);
++
++    this->videoSurface_ = new StreamVideoSurface(this);
++    root->addWidget(this->videoSurface_, 1);
++
++    for (auto *w : this->findChildren<QWidget *>())
++    {
++        w->setFocusPolicy(Qt::NoFocus);
++    }
++
++    // Wire signals
++    QObject::connect(this->videoSurface_, &StreamVideoSurface::wheelDelta, this,
++                     [this](int delta) {
++                         this->adjustVolume(delta);
++                     });
++    QObject::connect(this->videoSurface_, &StreamVideoSurface::doubleClicked,
++                     this, [this]() {
++                         Q_EMIT this->soloRequested(this);
++                     });
++    QObject::connect(this->videoSurface_,
++                     &StreamVideoSurface::contextMenuRequested, this,
++                     [this](const QPoint &globalPos) {
++                         this->showVideoContextMenu(globalPos);
++                     });
++    QObject::connect(this->videoSurface_, &StreamVideoSurface::winIdChanged,
++                     this, [this](int64_t newWid) {
++                         if (this->player_ && newWid != 0 &&
++                             newWid != this->boundHwnd_ &&
++                             MoltoEngineApi::instance().setHwnd)
++                         {
++                             this->boundHwnd_ = newWid;
++                             MoltoEngineApi::instance().setHwnd(this->player_,
++                                                                newWid);
++                         }
++                     });
++
++    QObject::connect(this->muteBtn_, &QPushButton::clicked, this, [this]() {
++        this->muted_ = !this->muted_;
++        if (this->player_)
++        {
++            MoltoEngineApi::instance().setMute(this->player_,
++                                               this->muted_ ? 1 : 0);
++        }
++        this->updateVolumeUi();
++        Q_EMIT this->mutedChanged(this, this->muted_);
++    });
++
++    QObject::connect(this->volSlider_, &QSlider::valueChanged, this,
++                     [this](int val) {
++                         const bool wasMuted = this->muted_;
++                         this->volume_ = static_cast<double>(val);
++                         this->muted_ = (val == 0);
++                         if (this->player_)
++                         {
++                             MoltoEngineApi::instance().setVolume(this->player_,
++                                                                  this->volume_);
++                             MoltoEngineApi::instance().setMute(
++                                 this->player_, this->muted_ ? 1 : 0);
++                         }
++                         this->updateVolumeUi();
++                         if (val > 0)
++                         {
++                             Q_EMIT this->volumeChanged(val);
++                         }
++                         if (this->muted_ != wasMuted)
++                         {
++                             Q_EMIT this->mutedChanged(this, this->muted_);
++                         }
++                     });
++
++    QObject::connect(this->qualityBtn_, &QPushButton::clicked, this, [this]() {
++        if (!this->player_)
++        {
++            return;
++        }
++        char buf[32]{};
++        if (MoltoEngineApi::instance().cycleQuality(this->player_,
++                                                    this->backend_, buf,
++                                                    sizeof(buf)) != 0)
++        {
++            this->desiredQuality_ = QString::fromUtf8(buf);
++            this->qualityBtn_->setText(shortQuality(this->desiredQuality_));
++            this->paused_ = false;
++            this->pauseBtn_->setText(QStringLiteral("||"));
++            Q_EMIT this->qualityChanged(this->desiredQuality_);
++        }
++    });
++
++    QObject::connect(this->syncBtn_, &QPushButton::clicked, this, [this]() {
++        if (!this->player_)
++        {
++            return;
++        }
++        const QByteArray q = this->desiredQuality_.toUtf8();
++        MoltoEngineApi::instance().reload(this->player_, q.constData(),
++                                          this->backend_);
++        this->paused_ = false;
++        this->pauseBtn_->setText(QStringLiteral("||"));
++    });
++
++    QObject::connect(this->pauseBtn_, &QPushButton::clicked, this, [this]() {
++        this->paused_ = !this->paused_;
++        if (this->player_)
++        {
++            MoltoEngineApi::instance().setPaused(this->player_,
++                                                 this->paused_ ? 1 : 0);
++        }
++        this->pauseBtn_->setText(this->paused_ ? QStringLiteral(">")
++                                               : QStringLiteral("||"));
++    });
++
++    QObject::connect(this->soloBtn_, &QPushButton::clicked, this, [this]() {
++        Q_EMIT this->soloRequested(this);
++    });
++
++    QObject::connect(this->closeBtn_, &QPushButton::clicked, this, [this]() {
++        Q_EMIT this->closeRequested(this);
++    });
++
++    this->updateVolumeUi();
++    this->applyTheme();
++    this->updateAdaptiveBar();
++    QTimer::singleShot(0, this, &StreamTileWidget::startPlayer);
++}
++
++StreamTileWidget::~StreamTileWidget()
++{
++    this->stopPlayer();
++}
++
++void StreamTileWidget::startPlayer()
++{
++    auto &api = MoltoEngineApi::instance();
++    if (!api.ensureLoaded())
++    {
++        this->titleLabel_->setText(
++            QStringLiteral("%1 (%2)").arg(this->displayName_, api.lastError()));
++        return;
++    }
++
++    const auto wid = static_cast<int64_t>(this->videoSurface_->winId());
++    this->boundHwnd_ = wid;
++    const QByteArray urlUtf8 = this->targetUrl_.toUtf8();
++    const QByteArray qUtf8 = this->desiredQuality_.toUtf8();
++
++    // Always request hardware decode with automatic CPU/GDI fallback in engine
++    this->player_ = api.create(wid, urlUtf8.constData(), qUtf8.constData(),
++                               this->volume_, this->muted_ ? 1 : 0, 1,
++                               this->backend_);
++    if (!this->player_)
++    {
++        this->titleLabel_->setText(
++            QStringLiteral("%1 (failed to open)").arg(this->displayName_));
++    }
++    else if (api.setBrightness)
++    {
++        const double br =
++            static_cast<double>(
++                getSettings()->moltorinoStreamDockBrightness.getValue()) /
++            100.0;
++        api.setBrightness(this->player_, br);
++    }
++}
++
++void StreamTileWidget::stopPlayer()
++{
++    if (this->player_)
++    {
++        MoltoEngineApi::instance().destroy(this->player_);
++        this->player_ = nullptr;
++    }
++}
++
++void StreamTileWidget::adjustVolume(int delta)
++{
++    const int next =
++        std::clamp(static_cast<int>(std::round(this->volume_)) + delta, 0, 100);
++    this->volSlider_->setValue(next);
++}
++
++void StreamTileWidget::updateVolumeUi()
++{
++    this->muteBtn_->setText(
++        (this->muted_ || this->volume_ <= 0.5) ? QStringLiteral("Mut")
++                                               : QStringLiteral("Vol"));
++}
++
++void StreamTileWidget::setBrightness(double brightness)
++{
++    if (this->player_ && MoltoEngineApi::instance().setBrightness)
++    {
++        MoltoEngineApi::instance().setBrightness(this->player_, brightness);
++    }
++}
++
++void StreamTileWidget::setBackend(int backend)
++{
++    this->backend_ = backend;
++}
++
++void StreamTileWidget::setSoloButtonVisible(bool visible, bool isSolo)
++{
++    this->soloEligible_ = visible;
++    this->isSolo_ = isSolo;
++    this->soloBtn_->setText(isSolo ? QStringLiteral("All")
++                                   : QStringLiteral("Max"));
++    this->updateAdaptiveBar();
++}
++
++void StreamTileWidget::resizeEvent(QResizeEvent *event)
++{
++    QWidget::resizeEvent(event);
++    this->updateAdaptiveBar();
++}
++
++void StreamTileWidget::updateAdaptiveBar()
++{
++    // Always keep live dot, streamer name, Mute, Quality, Pause, and Close (x) visible & unclipped!
++    const int w = this->width();
++    this->volSlider_->setVisible(w >= 300);
++    this->syncBtn_->setVisible(w >= 235);
++    this->soloBtn_->setVisible(this->soloEligible_ && w >= 195);
++}
++
++void StreamTileWidget::showVideoContextMenu(const QPoint &globalPos)
++{
++    QMenu menu(this);
++    auto *muteAct = menu.addAction(
++        (this->muted_ || this->volume_ <= 0.5) ? QStringLiteral("Unmute")
++                                               : QStringLiteral("Mute"));
++    QObject::connect(muteAct, &QAction::triggered, this->muteBtn_,
++                     &QPushButton::click);
++
++    auto *qualAct = menu.addAction(
++        QStringLiteral("Cycle Quality (%1)").arg(this->qualityBtn_->text()));
++    QObject::connect(qualAct, &QAction::triggered, this->qualityBtn_,
++                     &QPushButton::click);
++
++    auto *liveAct = menu.addAction(QStringLiteral("Jump to Live Edge"));
++    QObject::connect(liveAct, &QAction::triggered, this->syncBtn_,
++                     &QPushButton::click);
++
++    auto *pauseAct = menu.addAction(
++        this->paused_ ? QStringLiteral("Resume") : QStringLiteral("Pause"));
++    QObject::connect(pauseAct, &QAction::triggered, this->pauseBtn_,
++                     &QPushButton::click);
++
++    if (this->soloEligible_)
++    {
++        menu.addSeparator();
++        auto *soloAct = menu.addAction(
++            this->isSolo_ ? QStringLiteral("Show All Streams")
++                          : QStringLiteral("Solo / Expand Stream"));
++        QObject::connect(soloAct, &QAction::triggered, this, [this]() {
++            Q_EMIT this->soloRequested(this);
++        });
++
++        auto *resetAct = menu.addAction(QStringLiteral("Reset Stream Sizes"));
++        QObject::connect(resetAct, &QAction::triggered, this, [this]() {
++            Q_EMIT this->resetSizesRequested();
++        });
++    }
++
++    menu.addSeparator();
++    auto *closeAct = menu.addAction(
++        QStringLiteral("Close %1").arg(this->displayName_));
++    QObject::connect(closeAct, &QAction::triggered, this, [this]() {
++        Q_EMIT this->closeRequested(this);
++    });
++
++    menu.exec(globalPos);
++}
++
++void StreamTileWidget::tickTelemetry(bool autoCatchup)
++{
++    if (!this->player_)
++    {
++        return;
++    }
++    if (this->videoSurface_ && this->videoSurface_->isVisible())
++    {
++        this->videoSurface_->syncNativeGeometry();
++    }
++    MoltoTelemetry tel{};
++    MoltoEngineApi::instance().tick(this->player_, autoCatchup ? 1 : 0, &tel);
++
++    const int roundedFps =
++        (tel.height > 0) ? static_cast<int>(std::round(tel.fps)) : 0;
++    const int latTenths = (tel.latencyMs > 0 && tel.latencyMs < 60000)
++                              ? static_cast<int>((tel.latencyMs + 50) / 100)
++                              : -1;
++    const QByteArray statusRaw(tel.status);
++    const QByteArray qualityRaw(tel.quality);
++
++    // Fast path: skip all QString/QColor/QStringList formatting when telemetry is unchanged!
++    if (tel.height == this->lastTelHeight_ && roundedFps == this->lastTelFps_ &&
++        latTenths == this->lastTelLatencyTenths_ &&
++        tel.isLive == this->lastTelLive_ &&
++        this->paused_ == this->lastTelPaused_ &&
++        statusRaw == this->lastTelStatus_ &&
++        qualityRaw == this->lastTelQuality_)
++    {
++        return;
++    }
++
++    this->lastTelHeight_ = tel.height;
++    this->lastTelFps_ = roundedFps;
++    this->lastTelLatencyTenths_ = latTenths;
++    this->lastTelLive_ = tel.isLive;
++    this->lastTelPaused_ = this->paused_;
++    this->lastTelStatus_ = statusRaw;
++    this->lastTelQuality_ = qualityRaw;
++
++    const QString status = QString::fromUtf8(statusRaw);
++    const QString quality = QString::fromUtf8(qualityRaw);
++    if (!quality.isEmpty())
++    {
++        const QString sq = shortQuality(quality);
++        if (sq != this->lastQualityText_)
++        {
++            this->lastQualityText_ = sq;
++            this->qualityBtn_->setText(sq);
++        }
++    }
++
++    auto *theme = getTheme();
++    const QColor dotCol = this->paused_
++                              ? theme->tabs.regular.text
++                              : (tel.isLive != 0 ? theme->tabs.liveIndicator
++                                                 : QColor(220, 158, 56));
++    const QString dotHex = dotCol.name();
++    if (dotHex != this->lastDotColor_)
++    {
++        this->lastDotColor_ = dotHex;
++        this->liveDot_->setStyleSheet(
++            QStringLiteral("color: %1; background: transparent; border: none;")
++                .arg(dotHex));
++    }
++
++    QStringList parts;
++    if (tel.height > 0)
++    {
++        const int fps = static_cast<int>(std::round(tel.fps));
++        if (fps > 35)
++        {
++            parts.push_back(QStringLiteral("%1p%2").arg(tel.height).arg(fps));
++        }
++        else
++        {
++            parts.push_back(QStringLiteral("%1p").arg(tel.height));
++        }
++    }
++    else if (!status.isEmpty())
++    {
++        parts.push_back(status);
++    }
++
++    if (tel.latencyMs > 0 && tel.latencyMs < 60000)
++    {
++        parts.push_back(
++            QStringLiteral("%1s").arg(static_cast<double>(tel.latencyMs) / 1000.0,
++                                      0, 'f', 1));
++    }
++
++    const QString newTitle =
++        parts.isEmpty()
++            ? this->displayName_
++            : QStringLiteral("%1  %2").arg(this->displayName_,
++                                           parts.join(QStringLiteral(" · ")));
++    if (newTitle != this->lastTitleText_)
++    {
++        this->lastTitleText_ = newTitle;
++        this->titleLabel_->setText(newTitle);
++    }
++}
++
++void StreamTileWidget::applyTheme()
++{
++    this->lastDotColor_.clear();
++    this->lastTelLive_ = -1;
++    auto *theme = getTheme();
++    const QString hdrBg = theme->splits.header.background.name();
++    const QString border = theme->splits.header.border.name();
++    const QString text = theme->splits.header.text.name();
++    const QString btnBg = theme->tabs.regular.backgrounds.regular.name();
++    const QString btnHover = theme->tabs.regular.backgrounds.hover.name();
++    const QString accent = theme->tabs.selected.line.regular.name();
++
++    this->barWidget_->setStyleSheet(QStringLiteral(
++        "QWidget { background: %1; border-bottom: 1px solid %2; color: %3; }"
++        "QLabel { background: transparent; border: none; color: %3; font-size: 11px; }"
++        "QPushButton { background: %4; color: %3; border: 1px solid %2; border-radius: 0px; font-size: 11px; padding: 0px 2px; }"
++        "QPushButton:hover { background: %5; border-color: %6; }"
++        "QSlider::groove:horizontal { height: 4px; background: %4; border: 1px solid %2; }"
++        "QSlider::sub-page:horizontal { background: %6; }"
++        "QSlider::handle:horizontal { width: 8px; margin: -3px 0; background: %3; border: 1px solid %2; }")
++                                        .arg(hdrBg, border, text, btnBg,
++                                             btnHover, accent));
++}
++
++// =============================================================================
++// StreamDockWindow (Embedded Unified Single-Window Pane)
++// =============================================================================
++
++StreamDockWindow::StreamDockWindow(Window *mainWindow, QWidget *parent)
++    : QWidget(parent)
++    , mainWindow_(mainWindow)
++{
++    this->setMinimumSize(220, 140);
++    this->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
++    this->setFocusPolicy(Qt::NoFocus);
++    this->setMouseTracking(true);
++
++    this->buildUi();
++    this->buildSettingsPanel();
++    for (auto *w : this->findChildren<QWidget *>())
++    {
++        if (qobject_cast<QLineEdit *>(w) != nullptr)
++        {
++            w->setFocusPolicy(Qt::ClickFocus);
++        }
++        else
++        {
++            w->setFocusPolicy(Qt::NoFocus);
++        }
++    }
++    this->applyMoltorinoStyles();
++
++    this->telemetryTimer_.setInterval(500);
++    QObject::connect(&this->telemetryTimer_, &QTimer::timeout, this, [this]() {
++        if (this->tiles_.empty())
++        {
++            this->telemetryTimer_.stop();
++            return;
++        }
++        const bool catchup =
++            getSettings()->moltorinoStreamDockCatchup.getValue();
++        for (auto *tile : this->tiles_)
++        {
++            tile->tickTelemetry(catchup);
++        }
++    });
++}
++
++StreamDockWindow::~StreamDockWindow()
++{
++    this->telemetryTimer_.stop();
++    this->closeAllStreams();
++}
++
++void StreamDockWindow::buildUi()
++{
++    this->setFocusPolicy(Qt::NoFocus);
++    this->setMouseTracking(true);
++    auto *root = new QVBoxLayout(this);
++    root->setContentsMargins(0, 0, 0, 0);
++    root->setSpacing(0);
++
++    // Compact Moltorino-styled stream pane toolbar
++    this->dockHeader_ = new QWidget(this);
++    this->dockHeader_->setFixedHeight(26);
++    auto *hdr = new QHBoxLayout(this->dockHeader_);
++    hdr->setContentsMargins(8, 2, 4, 2);
++    hdr->setSpacing(4);
++
++    this->headerTitle_ = new QLabel(QStringLiteral("Stream"), this->dockHeader_);
++    this->headerTitle_->setSizePolicy(QSizePolicy::Ignored,
++                                      QSizePolicy::Preferred);
++    hdr->addWidget(this->headerTitle_, 1);
++
++    this->addBtn_ = new QPushButton(QStringLiteral("+"), this->dockHeader_);
++    this->addBtn_->setFixedSize(22, 20);
++    this->addBtn_->setToolTip(QStringLiteral("Add another stream"));
++    QObject::connect(this->addBtn_, &QPushButton::clicked, this, [this]() {
++        this->toggleAddBar();
++    });
++    hdr->addWidget(this->addBtn_);
++
++    this->resetSizesBtn_ = new QPushButton(QStringLiteral("1:1"), this->dockHeader_);
++    this->resetSizesBtn_->setFixedHeight(20);
++    this->resetSizesBtn_->setToolTip(
++        QStringLiteral("Reset resized stream tiles back to equal sizes"));
++    this->resetSizesBtn_->setVisible(false);
++    QObject::connect(this->resetSizesBtn_, &QPushButton::clicked, this, [this]() {
++        this->resetStreamSplitterSizes();
++    });
++    hdr->addWidget(this->resetSizesBtn_);
++
++    this->layoutBtn_ = new QPushButton(this->dockHeader_);
++    this->layoutBtn_->setFixedHeight(20);
++    this->layoutBtn_->setToolTip(
++        QStringLiteral("Switch multi-stream layout (Grid / Stack / Row / Tabs)"));
++    QObject::connect(this->layoutBtn_, &QPushButton::clicked, this, [this]() {
++        this->cycleLayoutMode();
++    });
++    hdr->addWidget(this->layoutBtn_);
++
++    this->dockBtn_ = new QPushButton(this->dockHeader_);
++    this->dockBtn_->setFixedHeight(20);
++    this->dockBtn_->setToolTip(
++        QStringLiteral("Move stream pane inside Moltorino (Right / Left / Top / Bottom)"));
++    QObject::connect(this->dockBtn_, &QPushButton::clicked, this, [this]() {
++        this->cycleDockMode();
++    });
++    hdr->addWidget(this->dockBtn_);
++
++    this->settingsBtn_ = new QPushButton(QStringLiteral("Settings"),
++                                         this->dockHeader_);
++    this->settingsBtn_->setCheckable(true);
++    this->settingsBtn_->setFixedHeight(20);
++    this->settingsBtn_->setToolTip(QStringLiteral("Stream settings"));
++    QObject::connect(this->settingsBtn_, &QPushButton::clicked, this, [this]() {
++        this->toggleSettingsPanel();
++    });
++    hdr->addWidget(this->settingsBtn_);
++
++    this->hideBtn_ = new QPushButton(QStringLiteral("×"), this->dockHeader_);
++    this->hideBtn_->setFixedSize(20, 20);
++    this->hideBtn_->setToolTip(QStringLiteral("Close all streams and hide pane"));
++    QObject::connect(this->hideBtn_, &QPushButton::clicked, this, [this]() {
++        this->closeAllStreams();
++        Q_EMIT this->hideRequested();
++    });
++    hdr->addWidget(this->hideBtn_);
++
++    root->addWidget(this->dockHeader_, 0);
++
++    // Inline "+ Add stream" bar
++    this->addBar_ = new QWidget(this);
++    this->addBar_->setFixedHeight(32);
++    auto *addLayout = new QHBoxLayout(this->addBar_);
++    addLayout->setContentsMargins(6, 4, 6, 4);
++    addLayout->setSpacing(4);
++
++    this->addInput_ = new QLineEdit(this->addBar_);
++    this->addInput_->setPlaceholderText(
++        QStringLiteral("Twitch channel or stream URL (Enter to watch)..."));
++    this->addSubmitBtn_ = new QPushButton(QStringLiteral("Watch"), this->addBar_);
++    this->addSubmitBtn_->setFixedWidth(60);
++    addLayout->addWidget(this->addInput_, 1);
++    addLayout->addWidget(this->addSubmitBtn_, 0);
++    this->addBar_->setVisible(false);
++    root->addWidget(this->addBar_, 0);
++
++    QObject::connect(this->addInput_, &QLineEdit::returnPressed, this, [this]() {
++        this->submitAddInput();
++    });
++    QObject::connect(this->addSubmitBtn_, &QPushButton::clicked, this, [this]() {
++        this->submitAddInput();
++    });
++
++    // Tab strip for Tabs multi-stream mode
++    this->tabStrip_ = new QWidget(this);
++    this->tabStrip_->setFixedHeight(26);
++    this->tabStripLayout_ = new QHBoxLayout(this->tabStrip_);
++    this->tabStripLayout_->setContentsMargins(4, 2, 4, 2);
++    this->tabStripLayout_->setSpacing(3);
++    this->tabStrip_->setVisible(false);
++    root->addWidget(this->tabStrip_, 0);
++
++    // Empty state
++    this->emptyLabel_ = new QLabel(
++        QStringLiteral("Middle-click any stream header in Moltorino\nor click '+' above to watch"),
++        this);
++    this->emptyLabel_->setAlignment(Qt::AlignCenter);
++    root->addWidget(this->emptyLabel_, 1);
++
++    // Resizable multi-stream splitter container
++    this->streamContainer_ = new QWidget(this);
++    this->streamRootLayout_ = new QVBoxLayout(this->streamContainer_);
++    this->streamRootLayout_->setContentsMargins(0, 0, 0, 0);
++    this->streamRootLayout_->setSpacing(0);
++    this->streamContainer_->setVisible(false);
++    root->addWidget(this->streamContainer_, 1);
++
++    this->updateHeaderState();
++}
++
++void StreamDockWindow::buildSettingsPanel()
++{
++    auto *root = qobject_cast<QVBoxLayout *>(this->layout());
++
++    this->settingsScroll_ = new QScrollArea(this);
++    this->settingsScroll_->setWidgetResizable(true);
++    this->settingsScroll_->setFrameShape(QFrame::NoFrame);
++
++    this->settingsPanel_ = new QWidget(this->settingsScroll_);
++    auto *v = new QVBoxLayout(this->settingsPanel_);
++    v->setContentsMargins(12, 10, 12, 10);
++    v->setSpacing(8);
++
++    auto makeRow = [&](const QString &title) {
++        auto *row = new QHBoxLayout();
++        row->setSpacing(5);
++        auto *lbl = new QLabel(title, this->settingsPanel_);
++        lbl->setFixedWidth(100);
++        row->addWidget(lbl);
++        v->addLayout(row);
++        return row;
++    };
++
++    auto makeBtn = [&](const QString &text, auto fn) {
++        auto *b = new QPushButton(text, this->settingsPanel_);
++        b->setCheckable(true);
++        b->setFixedHeight(22);
++        QObject::connect(b, &QPushButton::clicked, this, std::move(fn));
++        return b;
++    };
++
++    auto *hdr = new QLabel(QStringLiteral("Stream Settings"),
++                           this->settingsPanel_);
++    hdr->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 13px;"));
++    v->addWidget(hdr);
++
++    // Size presets
++    {
++        auto *row = makeRow(QStringLiteral("Pane Size:"));
++        for (auto [lbl, w, h] : std::initializer_list<std::tuple<const char *, int, int>>{
++                 {"480", 480, 300},
++                 {"640", 640, 390},
++                 {"800", 800, 480},
++                 {"960", 960, 570},
++             })
++        {
++            auto *b = new QPushButton(QString::fromLatin1(lbl), this->settingsPanel_);
++            b->setFixedHeight(22);
++            QObject::connect(b, &QPushButton::clicked, this, [this, w, h]() {
++                auto *s = getSettings();
++                s->moltorinoStreamDockWidth.setValue(w);
++                s->moltorinoStreamDockHeight.setValue(h);
++                Q_EMIT this->layoutSettingsChanged(true);
++                this->refreshSettingsButtons();
++            });
++            row->addWidget(b);
++        }
++        row->addStretch(1);
++    }
++
++    // Dock side inside Moltorino
++    {
++        auto *row = makeRow(QStringLiteral("Position:"));
++        auto setDock = [this](const QString &m) {
++            getSettings()->moltorinoStreamDockMode.setValue(m);
++            Q_EMIT this->layoutSettingsChanged(true);
++            this->updateHeaderState();
++            this->refreshSettingsButtons();
++        };
++        this->btnDockRight_ = makeBtn(QStringLiteral("Right"), [setDock]() { setDock(QStringLiteral("right")); });
++        this->btnDockLeft_ = makeBtn(QStringLiteral("Left"), [setDock]() { setDock(QStringLiteral("left")); });
++        this->btnDockTop_ = makeBtn(QStringLiteral("Top"), [setDock]() { setDock(QStringLiteral("top")); });
++        this->btnDockBottom_ = makeBtn(QStringLiteral("Bottom"), [setDock]() { setDock(QStringLiteral("bottom")); });
++        for (auto *b : {this->btnDockRight_, this->btnDockLeft_, this->btnDockTop_, this->btnDockBottom_})
++        {
++            row->addWidget(b);
++        }
++        row->addStretch(1);
++    }
++
++    // Multi-stream layout
++    {
++        auto *row = makeRow(QStringLiteral("Multi-Stream:"));
++        auto setLay = [this](const QString &m) {
++            getSettings()->moltorinoStreamDockLayout.setValue(m);
++            this->soloTile_ = nullptr;
++            this->relayoutStreams(true);
++            this->updateHeaderState();
++            this->refreshSettingsButtons();
++        };
++        this->btnLayoutGrid_ = makeBtn(QStringLiteral("Grid"), [setLay]() { setLay(QStringLiteral("grid")); });
++        this->btnLayoutStack_ = makeBtn(QStringLiteral("Stack"), [setLay]() { setLay(QStringLiteral("stack")); });
++        this->btnLayoutRow_ = makeBtn(QStringLiteral("Row"), [setLay]() { setLay(QStringLiteral("row")); });
++        this->btnLayoutTabs_ = makeBtn(QStringLiteral("Tabs"), [setLay]() { setLay(QStringLiteral("tabs")); });
++        for (auto *b : {this->btnLayoutGrid_, this->btnLayoutStack_, this->btnLayoutRow_, this->btnLayoutTabs_})
++        {
++            row->addWidget(b);
++        }
++        row->addStretch(1);
++    }
++
++    // Default volume
++    {
++        auto *row = makeRow(QStringLiteral("Default Volume:"));
++        this->sldDefVol_ = new QSlider(Qt::Horizontal, this->settingsPanel_);
++        this->sldDefVol_->setRange(0, 100);
++        this->sldDefVol_->setFixedWidth(130);
++        this->lblDefVol_ = new QLabel(this->settingsPanel_);
++        this->lblDefVol_->setFixedWidth(36);
++        QObject::connect(this->sldDefVol_, &QSlider::valueChanged, this, [this](int val) {
++            getSettings()->moltorinoStreamDockVolume.setValue(val);
++            this->lblDefVol_->setText(QStringLiteral("%1%").arg(val));
++        });
++        row->addWidget(this->sldDefVol_);
++        row->addWidget(this->lblDefVol_);
++
++        this->btnAutoMute_ = makeBtn(QStringLiteral("Mute extra"), [this]() {
++            auto *s = getSettings();
++            s->moltorinoStreamDockAutoMuteExtra.setValue(
++                !s->moltorinoStreamDockAutoMuteExtra.getValue());
++            this->refreshSettingsButtons();
++        });
++        row->addWidget(this->btnAutoMute_);
++        row->addStretch(1);
++    }
++
++    // Brightness slider
++    {
++        auto *row = makeRow(QStringLiteral("Brightness:"));
++        this->sldBrightness_ = new QSlider(Qt::Horizontal, this->settingsPanel_);
++        this->sldBrightness_->setRange(20, 200);
++        this->sldBrightness_->setFixedWidth(130);
++        this->lblBrightness_ = new QLabel(this->settingsPanel_);
++        this->lblBrightness_->setFixedWidth(40);
++        QObject::connect(this->sldBrightness_, &QSlider::valueChanged, this,
++                         [this](int val) {
++                             getSettings()->moltorinoStreamDockBrightness.setValue(val);
++                             this->lblBrightness_->setText(
++                                 QStringLiteral("%1%").arg(val));
++                             const double br = static_cast<double>(val) / 100.0;
++                             for (auto *tile : this->tiles_)
++                             {
++                                 tile->setBrightness(br);
++                             }
++                         });
++        row->addWidget(this->sldBrightness_);
++        row->addWidget(this->lblBrightness_);
++        auto *resetBr = new QPushButton(QStringLiteral("Reset"), this->settingsPanel_);
++        resetBr->setFixedHeight(22);
++        QObject::connect(resetBr, &QPushButton::clicked, this, [this]() {
++            this->sldBrightness_->setValue(100);
++        });
++        row->addWidget(resetBr);
++        row->addStretch(1);
++    }
++
++    // Quality & Performance
++    {
++        auto *row = makeRow(QStringLiteral("Quality / Perf:"));
++        this->btnDefQuality_ = new QPushButton(this->settingsPanel_);
++        this->btnDefQuality_->setFixedHeight(22);
++        QObject::connect(this->btnDefQuality_, &QPushButton::clicked, this, [this]() {
++            auto *s = getSettings();
++            const QString cur = s->moltorinoStreamDockQuality.getValue();
++            QString next = QStringLiteral("best");
++            if (cur == "best")
++            {
++                next = QStringLiteral("1080p60");
++            }
++            else if (cur == "1080p60")
++            {
++                next = QStringLiteral("720p60");
++            }
++            else if (cur == "720p60")
++            {
++                next = QStringLiteral("480p");
++            }
++            else if (cur == "480p")
++            {
++                next = QStringLiteral("audio_only");
++            }
++            s->moltorinoStreamDockQuality.setValue(next);
++            this->refreshSettingsButtons();
++        });
++        row->addWidget(this->btnDefQuality_);
++
++        this->btnCatchup_ = makeBtn(QStringLiteral("Live Catchup"), [this]() {
++            auto *s = getSettings();
++            s->moltorinoStreamDockCatchup.setValue(
++                !s->moltorinoStreamDockCatchup.getValue());
++            this->refreshSettingsButtons();
++        });
++        row->addWidget(this->btnCatchup_);
++        row->addStretch(1);
++    }
++
++    // Integration
++    {
++        auto *row = makeRow(QStringLiteral("Integration:"));
++        this->btnEngine_ = new QPushButton(this->settingsPanel_);
++        this->btnEngine_->setFixedHeight(22);
++        QObject::connect(this->btnEngine_, &QPushButton::clicked, this, [this]() {
++            auto *s = getSettings();
++            const int next = s->moltorinoStreamDockBackend.getValue() == 0 ? 1 : 0;
++            s->moltorinoStreamDockBackend.setValue(next);
++            for (auto *tile : this->tiles_)
++            {
++                tile->setBackend(next);
++            }
++            this->refreshSettingsButtons();
++        });
++        row->addWidget(this->btnEngine_);
++
++        this->btnMiddleClick_ = makeBtn(QStringLiteral("MClick header"), [this]() {
++            auto *s = getSettings();
++            s->moltorinoStreamDockMiddleClick.setValue(
++                !s->moltorinoStreamDockMiddleClick.getValue());
++            this->refreshSettingsButtons();
++        });
++        row->addWidget(this->btnMiddleClick_);
++
++        this->btnMiddleClickTab_ = makeBtn(QStringLiteral("MClick tabs"), [this]() {
++            auto *s = getSettings();
++            s->moltorinoStreamDockMiddleClickTab.setValue(
++                !s->moltorinoStreamDockMiddleClickTab.getValue());
++            this->refreshSettingsButtons();
++        });
++        row->addWidget(this->btnMiddleClickTab_);
++        row->addStretch(1);
++    }
++
++    v->addStretch(1);
++
++    this->settingsScroll_->setWidget(this->settingsPanel_);
++    this->settingsScroll_->setVisible(false);
++    root->addWidget(this->settingsScroll_, 1);
++    this->refreshSettingsButtons();
++}
++
++void StreamDockWindow::refreshSettingsButtons()
++{
++    auto *s = getSettings();
++    const QString dock = normalizeDockMode(s->moltorinoStreamDockMode.getValue());
++    const QString lay = s->moltorinoStreamDockLayout.getValue();
++    const int vol = std::clamp(s->moltorinoStreamDockVolume.getValue(), 0, 100);
++
++    this->btnDockRight_->setChecked(dock == "right");
++    this->btnDockLeft_->setChecked(dock == "left");
++    this->btnDockTop_->setChecked(dock == "top");
++    this->btnDockBottom_->setChecked(dock == "bottom");
++
++    this->btnLayoutGrid_->setChecked(lay == "grid");
++    this->btnLayoutStack_->setChecked(lay == "stack");
++    this->btnLayoutRow_->setChecked(lay == "row");
++    this->btnLayoutTabs_->setChecked(lay == "tabs");
++
++    this->sldDefVol_->blockSignals(true);
++    this->sldDefVol_->setValue(vol);
++    this->sldDefVol_->blockSignals(false);
++    this->lblDefVol_->setText(QStringLiteral("%1%").arg(vol));
++
++    const int br =
++        std::clamp(s->moltorinoStreamDockBrightness.getValue(), 20, 200);
++    this->sldBrightness_->blockSignals(true);
++    this->sldBrightness_->setValue(br);
++    this->sldBrightness_->blockSignals(false);
++    this->lblBrightness_->setText(QStringLiteral("%1%").arg(br));
++
++    this->btnAutoMute_->setChecked(s->moltorinoStreamDockAutoMuteExtra.getValue());
++    this->btnDefQuality_->setText(
++        QStringLiteral("Quality: %1").arg(s->moltorinoStreamDockQuality.getValue()));
++    this->btnCatchup_->setChecked(s->moltorinoStreamDockCatchup.getValue());
++    this->btnEngine_->setText(
++        s->moltorinoStreamDockBackend.getValue() == 0
++            ? QStringLiteral("Built-in")
++            : QStringLiteral("Streamlink"));
++    this->btnMiddleClick_->setChecked(s->moltorinoStreamDockMiddleClick.getValue());
++    this->btnMiddleClickTab_->setChecked(
++        s->moltorinoStreamDockMiddleClickTab.getValue());
++}
++
++void StreamDockWindow::openStream(const QString &displayName,
++                                  const QString &targetUrl)
++{
++    for (size_t i = 0; i < this->tiles_.size(); ++i)
++    {
++        if (this->tiles_[i]->displayName().compare(displayName,
++                                                   Qt::CaseInsensitive) == 0 ||
++            this->tiles_[i]->targetUrl().compare(targetUrl,
++                                                 Qt::CaseInsensitive) == 0)
++        {
++            this->activeTab_ = static_cast<int>(i);
++            if (this->soloTile_ != nullptr)
++            {
++                this->soloTile_ = this->tiles_[i];
++            }
++            this->settingsVisible_ = false;
++            this->settingsBtn_->setChecked(false);
++            this->settingsScroll_->setVisible(false);
++            Q_EMIT this->showRequested();
++            this->relayoutStreams(true);
++            return;
++        }
++    }
++
++    auto *s = getSettings();
++    const bool muted =
++        (!this->tiles_.empty() && s->moltorinoStreamDockAutoMuteExtra.getValue())
++            ? true
++            : s->moltorinoStreamDockMuted.getValue();
++    auto *tile = new StreamTileWidget(
++        displayName, targetUrl,
++        static_cast<double>(s->moltorinoStreamDockVolume.getValue()), muted,
++        s->moltorinoStreamDockQuality.getValue(),
++        s->moltorinoStreamDockBackend.getValue(), this->streamContainer_);
++
++    QObject::connect(tile, &StreamTileWidget::volumeChanged, this,
++                     [this](int vol) {
++                         getSettings()->moltorinoStreamDockVolume.setValue(vol);
++                         if (this->settingsVisible_)
++                         {
++                             this->refreshSettingsButtons();
++                         }
++                     });
++
++    QObject::connect(tile, &StreamTileWidget::mutedChanged, this,
++                     [this](StreamTileWidget *t, bool isMuted) {
++                         // Persist mute state from primary/only stream so extra auto-muted streams don't override it.
++                         if (this->tiles_.size() <= 1 ||
++                             (!this->tiles_.empty() && this->tiles_[0] == t))
++                         {
++                             getSettings()->moltorinoStreamDockMuted.setValue(
++                                 isMuted);
++                         }
++                     });
++
++    QObject::connect(tile, &StreamTileWidget::qualityChanged, this,
++                     [this](const QString &q) {
++                         if (!q.isEmpty())
++                         {
++                             getSettings()->moltorinoStreamDockQuality.setValue(
++                                 q);
++                             if (this->settingsVisible_)
++                             {
++                                 this->refreshSettingsButtons();
++                             }
++                         }
++                     });
++
++    QObject::connect(tile, &StreamTileWidget::closeRequested, this,
++                     [this](StreamTileWidget *t) {
++                         this->closeTile(t);
++                     });
++
++    QObject::connect(tile, &StreamTileWidget::soloRequested, this,
++                     [this](StreamTileWidget *t) {
++                         if (this->tiles_.size() <= 1)
++                         {
++                             return;
++                         }
++                         this->soloTile_ = (this->soloTile_ == t) ? nullptr : t;
++                         this->relayoutStreams(true);
++                     });
++
++    QObject::connect(tile, &StreamTileWidget::resetSizesRequested, this,
++                     [this]() {
++                         this->resetStreamSplitterSizes();
++                     });
++
++    this->tiles_.push_back(tile);
++    if (!this->telemetryTimer_.isActive())
++    {
++        this->telemetryTimer_.start();
++    }
++    this->activeTab_ = static_cast<int>(this->tiles_.size()) - 1;
++    this->soloTile_ = nullptr;
++    this->settingsVisible_ = false;
++    this->settingsBtn_->setChecked(false);
++    this->settingsScroll_->setVisible(false);
++
++    Q_EMIT this->showRequested();
++    this->relayoutStreams(true);
++    this->updateHeaderState();
++}
++
++void StreamDockWindow::closeTile(StreamTileWidget *t)
++{
++    if (t == nullptr)
++    {
++        return;
++    }
++    // Stop audio & D3D11VA pipeline immediately (0ms) before layout/memory trim!
++    t->stopPlayer();
++
++    auto it = std::find(this->tiles_.begin(), this->tiles_.end(), t);
++    if (it != this->tiles_.end())
++    {
++        this->tiles_.erase(it);
++    }
++    if (this->soloTile_ == t)
++    {
++        this->soloTile_ = nullptr;
++    }
++    t->setParent(this->streamContainer_);
++    t->hide();
++    t->deleteLater();
++    if (this->activeTab_ >= static_cast<int>(this->tiles_.size()) &&
++        !this->tiles_.empty())
++    {
++        this->activeTab_ = static_cast<int>(this->tiles_.size()) - 1;
++    }
++    this->relayoutStreams(true);
++    this->updateHeaderState();
++    if (this->tiles_.empty())
++    {
++        this->telemetryTimer_.stop();
++        // Last player's molto_player_destroy() already trimmed GPU & process heap memory.
++        requestTransientMemoryPressureRelief();
++        Q_EMIT this->hideRequested();
++    }
++}
++
++void StreamDockWindow::closeAllStreams()
++{
++    for (auto *tile : this->tiles_)
++    {
++        tile->setParent(this->streamContainer_);
++        delete tile;
++    }
++    this->tiles_.clear();
++    this->telemetryTimer_.stop();
++    this->soloTile_ = nullptr;
++    this->activeTab_ = 0;
++    this->relayoutStreams(true);
++    this->updateHeaderState();
++    if (MoltoEngineApi::instance().trimMemory)
++    {
++        MoltoEngineApi::instance().trimMemory();
++    }
++    requestTransientMemoryPressureRelief();
++}
++
++void StreamDockWindow::resetStreamSplitterSizes()
++{
++    for (auto *sp : this->activeSplitters_)
++    {
++        if (sp == nullptr || sp->count() <= 1)
++        {
++            continue;
++        }
++        QList<int> eq;
++        eq.reserve(sp->count());
++        for (int i = 0; i < sp->count(); ++i)
++        {
++            eq.push_back(1000);
++        }
++        sp->setSizes(eq);
++    }
++}
++
++void StreamDockWindow::styleSplitters()
++{
++    auto *theme = getTheme();
++    const QString border = theme->splits.header.border.name();
++    const QString accent = theme->tabs.selected.line.regular.name();
++    const QString css = QStringLiteral(
++        "QSplitter::handle { background: %1; }"
++        "QSplitter::handle:hover { background: %2; }")
++                            .arg(border, accent);
++    for (auto *sp : this->activeSplitters_)
++    {
++        if (sp != nullptr)
++        {
++            sp->setStyleSheet(css);
++        }
++    }
++}
++
++void StreamDockWindow::relayoutStreams(bool force)
++{
++    const size_t n = this->tiles_.size();
++    const QString lay = getSettings()->moltorinoStreamDockLayout.getValue();
++
++    int cols = 1;
++    if (lay == "stack")
++    {
++        cols = 1;
++    }
++    else if (lay == "row")
++    {
++        cols = static_cast<int>(std::max<size_t>(1, n));
++    }
++    else if (lay == "tabs")
++    {
++        cols = 1;
++    }
++    else
++    {
++        if (n <= 1)
++        {
++            cols = 1;
++        }
++        else if (n == 2)
++        {
++            cols = (this->width() >= this->height()) ? 2 : 1;
++        }
++        else
++        {
++            cols = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n))));
++        }
++    }
++
++    if (!force && !this->settingsVisible_ && cols == this->lastGridCols_)
++    {
++        return;
++    }
++    this->lastGridCols_ = cols;
++
++    if (this->settingsVisible_)
++    {
++        this->layoutDirtyWhileSettings_ = true;
++        this->emptyLabel_->setVisible(false);
++        this->tabStrip_->setVisible(false);
++        this->streamContainer_->setVisible(false);
++        this->settingsScroll_->setVisible(true);
++        this->resetSizesBtn_->setVisible(false);
++        return;
++    }
++    this->layoutDirtyWhileSettings_ = false;
++
++    // Detach live stream tiles back to streamContainer_ BEFORE deleting old splitters!
++    for (auto *t : this->tiles_)
++    {
++        if (t->parentWidget() != this->streamContainer_)
++        {
++            t->setParent(this->streamContainer_);
++        }
++    }
++    while (QLayoutItem *item = this->streamRootLayout_->takeAt(0))
++    {
++        if (QWidget *w = item->widget())
++        {
++            if (std::find(this->tiles_.begin(), this->tiles_.end(), w) ==
++                this->tiles_.end())
++            {
++                delete w;
++            }
++        }
++        delete item;
++    }
++    this->activeSplitters_.clear();
++
++    while (QLayoutItem *item = this->tabStripLayout_->takeAt(0))
++    {
++        if (QWidget *w = item->widget())
++        {
++            w->deleteLater();
++        }
++        delete item;
++    }
++
++    this->settingsScroll_->setVisible(false);
++
++    if (n == 0)
++    {
++        this->emptyLabel_->setVisible(true);
++        this->tabStrip_->setVisible(false);
++        this->streamContainer_->setVisible(false);
++        this->resetSizesBtn_->setVisible(false);
++        return;
++    }
++
++    this->emptyLabel_->setVisible(false);
++    this->streamContainer_->setVisible(true);
++
++    const bool tabMode = (lay == "tabs" && n > 1 && this->soloTile_ == nullptr);
++    this->tabStrip_->setVisible(tabMode);
++    this->resetSizesBtn_->setVisible(n > 1 && !tabMode &&
++                                     this->soloTile_ == nullptr);
++
++    if (this->soloTile_ != nullptr)
++    {
++        for (auto *t : this->tiles_)
++        {
++            const bool show = (t == this->soloTile_);
++            t->setSoloButtonVisible(n > 1, show);
++            if (show)
++            {
++                this->streamRootLayout_->addWidget(t, 1);
++                t->show();
++            }
++            else
++            {
++                t->hide();
++            }
++        }
++        return;
++    }
++
++    if (tabMode)
++    {
++        this->activeTab_ =
++            std::clamp(this->activeTab_, 0, static_cast<int>(n) - 1);
++        for (size_t i = 0; i < n; ++i)
++        {
++            auto *t = this->tiles_[i];
++            const bool active = (static_cast<int>(i) == this->activeTab_);
++            t->setSoloButtonVisible(false, false);
++            if (active)
++            {
++                this->streamRootLayout_->addWidget(t, 1);
++                t->show();
++            }
++            else
++            {
++                t->hide();
++            }
++
++            auto *tabBtn = new QPushButton(t->displayName(), this->tabStrip_);
++            tabBtn->setFocusPolicy(Qt::NoFocus);
++            tabBtn->setCheckable(true);
++            tabBtn->setChecked(active);
++            tabBtn->setFixedHeight(20);
++            QObject::connect(tabBtn, &QPushButton::clicked, this, [this, i]() {
++                this->activeTab_ = static_cast<int>(i);
++                this->relayoutStreams(true);
++            });
++            this->tabStripLayout_->addWidget(tabBtn);
++
++            auto *tabClose = new QPushButton(QStringLiteral("×"), this->tabStrip_);
++            tabClose->setFocusPolicy(Qt::NoFocus);
++            tabClose->setFixedSize(18, 20);
++            tabClose->setToolTip(
++                QStringLiteral("Close %1").arg(t->displayName()));
++            QObject::connect(tabClose, &QPushButton::clicked, this, [this, t]() {
++                this->closeTile(t);
++            });
++            this->tabStripLayout_->addWidget(tabClose);
++        }
++        this->tabStripLayout_->addStretch(1);
++        return;
++    }
++
++    if (n == 1)
++    {
++        auto *t = this->tiles_[0];
++        t->setSoloButtonVisible(false, false);
++        this->streamRootLayout_->addWidget(t, 1);
++        t->show();
++        return;
++    }
++
++    auto makeSplitter = [&](Qt::Orientation orient, QWidget *parent) {
++        auto *sp = new QSplitter(orient, parent);
++        sp->setFocusPolicy(Qt::NoFocus);
++        sp->setChildrenCollapsible(false);
++        sp->setHandleWidth(4);
++        sp->setOpaqueResize(false);
++        this->activeSplitters_.push_back(sp);
++        return sp;
++    };
++
++    const int rows = static_cast<int>((n + static_cast<size_t>(cols) - 1) /
++                                      static_cast<size_t>(cols));
++
++    if (rows == 1)
++    {
++        auto *hSplit = makeSplitter(Qt::Horizontal, this->streamContainer_);
++        for (auto *t : this->tiles_)
++        {
++            t->setSoloButtonVisible(true, false);
++            hSplit->addWidget(t);
++        }
++        this->streamRootLayout_->addWidget(hSplit, 1);
++    }
++    else if (cols == 1)
++    {
++        auto *vSplit = makeSplitter(Qt::Vertical, this->streamContainer_);
++        for (auto *t : this->tiles_)
++        {
++            t->setSoloButtonVisible(true, false);
++            vSplit->addWidget(t);
++        }
++        this->streamRootLayout_->addWidget(vSplit, 1);
++    }
++    else
++    {
++        auto *vSplit = makeSplitter(Qt::Vertical, this->streamContainer_);
++        size_t idx = 0;
++        for (int r = 0; r < rows && idx < n; ++r)
++        {
++            const size_t rowCount = std::min<size_t>(static_cast<size_t>(cols), n - idx);
++            if (rowCount == 1)
++            {
++                auto *t = this->tiles_[idx++];
++                t->setSoloButtonVisible(true, false);
++                vSplit->addWidget(t);
++            }
++            else
++            {
++                auto *rowSplit = makeSplitter(Qt::Horizontal, vSplit);
++                for (size_t c = 0; c < rowCount; ++c)
++                {
++                    auto *t = this->tiles_[idx++];
++                    t->setSoloButtonVisible(true, false);
++                    rowSplit->addWidget(t);
++                }
++                vSplit->addWidget(rowSplit);
++            }
++        }
++        this->streamRootLayout_->addWidget(vSplit, 1);
++    }
++
++    for (auto *sp : this->activeSplitters_)
++    {
++        sp->show();
++    }
++    for (auto *t : this->tiles_)
++    {
++        t->show();
++    }
++    this->styleSplitters();
++    this->resetStreamSplitterSizes();
++}
++
++void StreamDockWindow::updateHeaderState()
++{
++    auto *s = getSettings();
++    if (this->tiles_.empty())
++    {
++        this->headerTitle_->setText(QStringLiteral("Stream"));
++    }
++    else if (this->tiles_.size() == 1)
++    {
++        this->headerTitle_->setText(QStringLiteral("Stream"));
++    }
++    else
++    {
++        this->headerTitle_->setText(
++            QStringLiteral("Streams (%1)").arg(this->tiles_.size()));
++    }
++
++    this->layoutBtn_->setText(
++        layoutLabel(s->moltorinoStreamDockLayout.getValue()));
++    this->dockBtn_->setText(dockLabel(s->moltorinoStreamDockMode.getValue()));
++}
++
++void StreamDockWindow::toggleAddBar()
++{
++    this->addBarVisible_ = !this->addBarVisible_;
++    this->addBar_->setVisible(this->addBarVisible_);
++    if (this->addBarVisible_)
++    {
++        if (this->settingsVisible_)
++        {
++            this->toggleSettingsPanel();
++        }
++        this->addInput_->clear();
++        this->addInput_->setFocus();
++    }
++}
++
++void StreamDockWindow::submitAddInput()
++{
++    const QString text = this->addInput_->text().trimmed();
++    this->addInput_->clearFocus();
++    this->addBarVisible_ = false;
++    this->addBar_->setVisible(false);
++    if (!text.isEmpty())
++    {
++        QString label = text;
++        label.remove(QStringLiteral("https://"));
++        label.remove(QStringLiteral("http://"));
++        label.remove(QStringLiteral("www.twitch.tv/"));
++        label.remove(QStringLiteral("twitch.tv/"));
++        this->openStream(label, text);
++    }
++}
++
++void StreamDockWindow::toggleSettingsPanel()
++{
++    this->settingsVisible_ = !this->settingsVisible_;
++    this->settingsBtn_->setChecked(this->settingsVisible_);
++    if (this->settingsVisible_)
++    {
++        this->addBarVisible_ = false;
++        this->addBar_->setVisible(false);
++        this->refreshSettingsButtons();
++        this->emptyLabel_->setVisible(false);
++        this->tabStrip_->setVisible(false);
++        this->streamContainer_->setVisible(false);
++        this->settingsScroll_->setVisible(true);
++        this->resetSizesBtn_->setVisible(false);
++        return;
++    }
++
++    // Fast path: restore live stream container without tearing down splitters or D3D11 HWNDs!
++    if (this->layoutDirtyWhileSettings_)
++    {
++        this->relayoutStreams(true);
++        return;
++    }
++    this->settingsScroll_->setVisible(false);
++    const size_t n = this->tiles_.size();
++    if (n == 0)
++    {
++        this->emptyLabel_->setVisible(true);
++        this->tabStrip_->setVisible(false);
++        this->streamContainer_->setVisible(false);
++        this->resetSizesBtn_->setVisible(false);
++        return;
++    }
++    const QString lay = getSettings()->moltorinoStreamDockLayout.getValue();
++    const bool tabMode = (lay == "tabs" && n > 1 && this->soloTile_ == nullptr);
++    this->emptyLabel_->setVisible(false);
++    this->streamContainer_->setVisible(true);
++    this->tabStrip_->setVisible(tabMode);
++    this->resetSizesBtn_->setVisible(n > 1 && !tabMode &&
++                                     this->soloTile_ == nullptr);
++}
++
++void StreamDockWindow::cycleDockMode()
++{
++    auto *s = getSettings();
++    const QString cur = normalizeDockMode(s->moltorinoStreamDockMode.getValue());
++    QString next = QStringLiteral("right");
++    if (cur == "right")
++    {
++        next = QStringLiteral("left");
++    }
++    else if (cur == "left")
++    {
++        next = QStringLiteral("top");
++    }
++    else if (cur == "top")
++    {
++        next = QStringLiteral("bottom");
++    }
++    s->moltorinoStreamDockMode.setValue(next);
++    Q_EMIT this->layoutSettingsChanged(true);
++    this->updateHeaderState();
++    this->refreshSettingsButtons();
++}
++
++void StreamDockWindow::cycleLayoutMode()
++{
++    auto *s = getSettings();
++    const QString cur = s->moltorinoStreamDockLayout.getValue();
++    QString next = QStringLiteral("grid");
++    if (cur == "grid")
++    {
++        next = QStringLiteral("stack");
++    }
++    else if (cur == "stack")
++    {
++        next = QStringLiteral("row");
++    }
++    else if (cur == "row")
++    {
++        next = QStringLiteral("tabs");
++    }
++    s->moltorinoStreamDockLayout.setValue(next);
++    this->soloTile_ = nullptr;
++    this->relayoutStreams(true);
++    this->updateHeaderState();
++    this->refreshSettingsButtons();
++}
++
++void StreamDockWindow::resizeEvent(QResizeEvent *event)
++{
++    QWidget::resizeEvent(event);
++    const int narrow = (this->width() < 290) ? 1 : 0;
++    if (narrow != this->lastNarrowState_)
++    {
++        this->lastNarrowState_ = narrow;
++        this->settingsBtn_->setText(narrow ? QStringLiteral("Cfg")
++                                           : QStringLiteral("Settings"));
++    }
++    // Avoid mid-drag splitter teardown while live D3D11 HWNDs are resizing.
++}
++
++void StreamDockWindow::applyMoltorinoStyles()
++{
++    auto *theme = getTheme();
++    const QString winBg = theme->window.background.name();
++    const QString splitBg = theme->splits.background.name();
++    const QString hdrBg = theme->splits.header.background.name();
++    const QString border = theme->splits.header.border.name();
++    const QString text = theme->window.text.name();
++    const QString dimText = theme->tabs.regular.text.name();
++    const QString btnBg = theme->tabs.regular.backgrounds.regular.name();
++    const QString btnHover = theme->tabs.regular.backgrounds.hover.name();
++    const QString selBg = theme->tabs.selected.backgrounds.regular.name();
++    const QString accent = theme->tabs.selected.line.regular.name();
++
++    this->setStyleSheet(
++        QStringLiteral("background: %1; color: %2;").arg(splitBg, text));
++
++    this->dockHeader_->setStyleSheet(QStringLiteral(
++        "QWidget { background: %1; border-bottom: 1px solid %2; color: %3; }"
++        "QLabel { background: transparent; border: none; color: %4; font-size: 11px; font-weight: 600; }"
++        "QPushButton { background: %5; color: %3; border: 1px solid %2; border-radius: 0px; font-size: 11px; padding: 0px 6px; }"
++        "QPushButton:hover { background: %6; border-color: %7; }"
++        "QPushButton:checked { background: %8; border-color: %7; }")
++                                         .arg(winBg, border, text, dimText,
++                                              btnBg, btnHover, accent, selBg));
++
++    this->emptyLabel_->setStyleSheet(
++        QStringLiteral("color: %1; background: %2; font-size: 12px;")
++            .arg(dimText, splitBg));
++
++    this->addBar_->setStyleSheet(QStringLiteral(
++        "QWidget { background: %1; border-bottom: 1px solid %2; }"
++        "QLineEdit { background: %3; color: %4; border: 1px solid %2; padding: 2px 6px; }"
++        "QPushButton { background: %5; color: %4; border: 1px solid %6; padding: 2px 8px; }"
++        "QPushButton:hover { background: %6; }")
++                                     .arg(hdrBg, border, winBg, text, selBg,
++                                          accent));
++
++    this->tabStrip_->setStyleSheet(QStringLiteral(
++        "QWidget { background: %1; border-bottom: 1px solid %2; }"
++        "QPushButton { background: %3; color: %4; border: 1px solid %2; padding: 1px 10px; font-size: 11px; }"
++        "QPushButton:hover { background: %5; }"
++        "QPushButton:checked { background: %6; color: %7; border-top: 2px solid %8; }")
++                                       .arg(winBg, border, btnBg, dimText,
++                                            btnHover, selBg, text, accent));
++
++    this->settingsScroll_->setStyleSheet(
++        QStringLiteral("QScrollArea { background: %1; border: none; }")
++            .arg(splitBg));
++
++    this->settingsPanel_->setStyleSheet(QStringLiteral(
++        "QWidget { background: %1; color: %2; font-size: 11px; }"
++        "QLabel { background: transparent; color: %2; }"
++        "QPushButton { background: %3; color: %2; border: 1px solid %4; padding: 2px 8px; border-radius: 0px; }"
++        "QPushButton:hover { background: %5; }"
++        "QPushButton:checked { background: %6; border-color: %7; color: %2; }"
++        "QSlider::groove:horizontal { height: 4px; background: %3; border: 1px solid %4; }"
++        "QSlider::sub-page:horizontal { background: %7; }"
++        "QSlider::handle:horizontal { width: 10px; margin: -3px 0; background: %2; border: 1px solid %4; }")
++                                            .arg(splitBg, text, btnBg, border,
++                                                 btnHover, selBg, accent));
++
++    this->styleSplitters();
++    for (auto *tile : this->tiles_)
++    {
++        tile->applyTheme();
++    }
++}
++
++}  // namespace chatterino
+diff --git a/src/widgets/StreamDockWindow.hpp b/src/widgets/StreamDockWindow.hpp
+new file mode 100644
+index 0000000..bc5c748
+--- /dev/null
++++ b/src/widgets/StreamDockWindow.hpp
+@@ -0,0 +1,236 @@
++// SPDX-FileCopyrightText: 2026 Contributors to Moltorino
++// SPDX-License-Identifier: MIT
++
++#pragma once
++
++#include "widgets/MoltoEngineApi.hpp"
++
++#include <QGridLayout>
++#include <QHBoxLayout>
++#include <QLabel>
++#include <QLineEdit>
++#include <QPaintEngine>
++#include <QPushButton>
++#include <QScrollArea>
++#include <QSlider>
++#include <QSplitter>
++#include <QTimer>
++#include <QVBoxLayout>
++#include <QWidget>
++
++#include <vector>
++
++namespace chatterino {
++
++class Window;
++
++class StreamVideoSurface : public QWidget
++{
++    Q_OBJECT
++
++public:
++    explicit StreamVideoSurface(QWidget *parent = nullptr);
++    QPaintEngine *paintEngine() const override
++    {
++        return nullptr;
++    }
++    void syncNativeGeometry();
++
++Q_SIGNALS:
++    void wheelDelta(int delta);
++    void doubleClicked();
++    void contextMenuRequested(const QPoint &globalPos);
++    void winIdChanged(int64_t newWinId);
++
++protected:
++    bool event(QEvent *event) override;
++    void paintEvent(QPaintEvent *event) override;
++    void wheelEvent(QWheelEvent *event) override;
++    void mouseDoubleClickEvent(QMouseEvent *event) override;
++    void contextMenuEvent(QContextMenuEvent *event) override;
++};
++
++class StreamTileWidget : public QWidget
++{
++    Q_OBJECT
++
++public:
++    StreamTileWidget(const QString &displayName, const QString &targetUrl,
++                     double volume, bool muted, const QString &quality,
++                     int backend, QWidget *parent = nullptr);
++    ~StreamTileWidget() override;
++
++    const QString &displayName() const
++    {
++        return this->displayName_;
++    }
++    const QString &targetUrl() const
++    {
++        return this->targetUrl_;
++    }
++
++    void applyTheme();
++    void stopPlayer();
++    void tickTelemetry(bool autoCatchup);
++    void setBrightness(double brightness);
++    void setBackend(int backend);
++    void setSoloButtonVisible(bool visible, bool isSolo);
++
++Q_SIGNALS:
++    void closeRequested(StreamTileWidget *tile);
++    void soloRequested(StreamTileWidget *tile);
++    void resetSizesRequested();
++    void volumeChanged(int volume);
++    void mutedChanged(StreamTileWidget *tile, bool muted);
++    void qualityChanged(const QString &quality);
++
++protected:
++    void resizeEvent(QResizeEvent *event) override;
++
++private:
++    void startPlayer();
++    void updateVolumeUi();
++    void updateAdaptiveBar();
++    void showVideoContextMenu(const QPoint &globalPos);
++    void adjustVolume(int delta);
++
++    QString displayName_;
++    QString targetUrl_;
++    QString desiredQuality_;
++    double volume_{20.0};
++    bool muted_{false};
++    bool paused_{false};
++    int backend_{0};
++    bool soloEligible_{false};
++    bool isSolo_{false};
++
++    MoltoPlayer *player_ = nullptr;
++    int64_t boundHwnd_{0};
++    QString lastDotColor_;
++    QString lastQualityText_;
++    QString lastTitleText_;
++    int lastTelHeight_{-1};
++    int lastTelFps_{-1};
++    int lastTelLatencyTenths_{-1};
++    int lastTelLive_{-1};
++    bool lastTelPaused_{false};
++    QByteArray lastTelStatus_;
++    QByteArray lastTelQuality_;
++
++    StreamVideoSurface *videoSurface_ = nullptr;
++    QWidget *barWidget_ = nullptr;
++    QLabel *liveDot_ = nullptr;
++    QLabel *titleLabel_ = nullptr;
++    QPushButton *muteBtn_ = nullptr;
++    QSlider *volSlider_ = nullptr;
++    QPushButton *qualityBtn_ = nullptr;
++    QPushButton *syncBtn_ = nullptr;
++    QPushButton *pauseBtn_ = nullptr;
++    QPushButton *soloBtn_ = nullptr;
++    QPushButton *closeBtn_ = nullptr;
++};
++
++/// Embedded single-window stream pane inside Moltorino's main Window.
++/// Shares the exact same OS window / taskbar entry / Alt+Tab slot as Moltorino.
++class StreamDockWindow : public QWidget
++{
++    Q_OBJECT
++
++public:
++    explicit StreamDockWindow(Window *mainWindow, QWidget *parent = nullptr);
++    ~StreamDockWindow() override;
++
++    void openStream(const QString &displayName, const QString &targetUrl);
++    void closeAllStreams();
++    void applyMoltorinoStyles();
++    bool hasStreams() const
++    {
++        return !this->tiles_.empty();
++    }
++
++Q_SIGNALS:
++    void showRequested();
++    void hideRequested();
++    void layoutSettingsChanged(bool resizeWindow);
++
++protected:
++    void resizeEvent(QResizeEvent *event) override;
++
++private:
++    void buildUi();
++    void buildSettingsPanel();
++    void closeTile(StreamTileWidget *tile);
++    void relayoutStreams(bool force = false);
++    void resetStreamSplitterSizes();
++    void updateHeaderState();
++    void refreshSettingsButtons();
++    void toggleAddBar();
++    void submitAddInput();
++    void toggleSettingsPanel();
++    void cycleDockMode();
++    void cycleLayoutMode();
++    void styleSplitters();
++
++    Window *mainWindow_ = nullptr;
++    bool settingsVisible_ = false;
++    bool layoutDirtyWhileSettings_ = false;
++    bool addBarVisible_ = false;
++    int activeTab_ = 0;
++    StreamTileWidget *soloTile_ = nullptr;
++    int lastGridCols_ = -1;
++    int lastNarrowState_ = -1;
++
++    // Compact native-styled pane header bar
++    QWidget *dockHeader_ = nullptr;
++    QLabel *headerTitle_ = nullptr;
++    QPushButton *addBtn_ = nullptr;
++    QPushButton *resetSizesBtn_ = nullptr;
++    QPushButton *layoutBtn_ = nullptr;
++    QPushButton *dockBtn_ = nullptr;
++    QPushButton *settingsBtn_ = nullptr;
++    QPushButton *hideBtn_ = nullptr;
++
++    // Inline quick-add bar
++    QWidget *addBar_ = nullptr;
++    QLineEdit *addInput_ = nullptr;
++    QPushButton *addSubmitBtn_ = nullptr;
++
++    // Tab strip (for Tabs multi-stream mode)
++    QWidget *tabStrip_ = nullptr;
++    QHBoxLayout *tabStripLayout_ = nullptr;
++
++    // Empty state placeholder
++    QLabel *emptyLabel_ = nullptr;
++
++    // Resizable multi-stream splitter container
++    QWidget *streamContainer_ = nullptr;
++    QVBoxLayout *streamRootLayout_ = nullptr;
++    std::vector<QSplitter *> activeSplitters_;
++    std::vector<StreamTileWidget *> tiles_;
++
++    // Inline settings drawer (native Moltorino themed, scrollable)
++    QScrollArea *settingsScroll_ = nullptr;
++    QWidget *settingsPanel_ = nullptr;
++    QPushButton *btnDockRight_ = nullptr;
++    QPushButton *btnDockLeft_ = nullptr;
++    QPushButton *btnDockTop_ = nullptr;
++    QPushButton *btnDockBottom_ = nullptr;
++    QPushButton *btnLayoutGrid_ = nullptr;
++    QPushButton *btnLayoutStack_ = nullptr;
++    QPushButton *btnLayoutRow_ = nullptr;
++    QPushButton *btnLayoutTabs_ = nullptr;
++    QLabel *lblDefVol_ = nullptr;
++    QSlider *sldDefVol_ = nullptr;
++    QLabel *lblBrightness_ = nullptr;
++    QSlider *sldBrightness_ = nullptr;
++    QPushButton *btnAutoMute_ = nullptr;
++    QPushButton *btnDefQuality_ = nullptr;
++    QPushButton *btnCatchup_ = nullptr;
++    QPushButton *btnEngine_ = nullptr;
++    QPushButton *btnMiddleClick_ = nullptr;
++    QPushButton *btnMiddleClickTab_ = nullptr;
++
++    QTimer telemetryTimer_;
++};
++
++}  // namespace chatterino
+diff --git a/src/widgets/Window.cpp b/src/widgets/Window.cpp
+index 10bdbe8..0267b41 100644
+--- a/src/widgets/Window.cpp
++++ b/src/widgets/Window.cpp
+@@ -29,6 +29,7 @@
+ #include "widgets/dialogs/WelcomeDialog.hpp"
+ #include "widgets/helper/NotebookTab.hpp"
+ #include "widgets/Notebook.hpp"
++#include "widgets/StreamDockWindow.hpp"
+ #include "widgets/splits/ClosedSplits.hpp"
+ #include "widgets/splits/Split.hpp"
+ #include "widgets/splits/SplitContainer.hpp"
+@@ -44,10 +45,13 @@
+ #include <QApplication>
+ #include <QCloseEvent>
+ #include <QDesktopServices>
++#include <QGuiApplication>
+ #include <QHeaderView>
+ #include <QMenuBar>
+ #include <QObject>
+ #include <QPalette>
++#include <QScreen>
++#include <QSplitter>
+ #include <QStandardItemModel>
+ #include <QVBoxLayout>
+ 
+@@ -121,6 +125,77 @@ SplitNotebook &Window::getNotebook()
+     return *this->notebook_;
+ }
+ 
++QRect Window::getLayoutBounds() const
++{
++    QRect r = this->getBounds();
++    if (this->streamDock_ != nullptr && this->streamDock_->isVisible() &&
++        this->streamDockExpanded_ && !this->isMaximized())
++    {
++        if (this->expandedDockSide_ == "left" ||
++            this->expandedDockSide_ == "right")
++        {
++            const int liveChatW =
++                this->notebook_ ? this->notebook_->width() : 0;
++            const int chatW = std::max(
++                260, liveChatW > 200 ? liveChatW : this->preDockChatRect_.width());
++            if (this->expandedDockSide_ == "left")
++            {
++                r.setLeft(r.right() - chatW + 1);
++            }
++            else
++            {
++                r.setWidth(chatW);
++            }
++        }
++        else if (this->expandedDockSide_ == "top" ||
++                 this->expandedDockSide_ == "bottom")
++        {
++            const int liveChatH =
++                this->notebook_ ? this->notebook_->height() : 0;
++            const int chatH = std::max(
++                200, liveChatH > 150 ? liveChatH : this->preDockChatRect_.height());
++            if (this->expandedDockSide_ == "top")
++            {
++                r.setTop(r.bottom() - chatH + 1);
++            }
++            else
++            {
++                r.setHeight(chatH);
++            }
++        }
++    }
++    return r;
++}
++
++void Window::openInStreamDock(const QString &displayName,
++                              const QString &targetUrl)
++{
++    if (!this->streamDock_)
++    {
++        return;
++    }
++    this->streamDock_->openStream(displayName, targetUrl);
++}
++
++void Window::toggleStreamDock()
++{
++    if (!this->streamDock_)
++    {
++        return;
++    }
++    this->setStreamDockVisible(!this->streamDock_->isVisible());
++}
++
++void Window::closeStreamDock()
++{
++    if (!this->streamDock_)
++    {
++        return;
++    }
++    this->streamDock_->closeAllStreams();
++    this->setStreamDockVisible(false);
++}
++
+ bool Window::event(QEvent *event)
+ {
+     switch (event->type())
+@@ -237,16 +312,330 @@ void Window::closeEvent(QCloseEvent *event)
+ void Window::addLayout()
+ {
+     auto *layout = new QVBoxLayout();
++    layout->setContentsMargins(0, 0, 0, 0);
++    layout->setSpacing(0);
+ 
+-    layout->addWidget(this->notebook_);
+-    this->getLayoutContainer()->setLayout(layout);
++    if (this->type_ == WindowType::Main)
++    {
++        this->mainSplitter_ =
++            new QSplitter(Qt::Horizontal, this->getLayoutContainer());
++        this->mainSplitter_->setFocusPolicy(Qt::NoFocus);
++        this->mainSplitter_->setMouseTracking(true);
++        this->mainSplitter_->setChildrenCollapsible(false);
++        this->mainSplitter_->setHandleWidth(4);
++        this->mainSplitter_->setOpaqueResize(false);
++
++        this->notebook_->setMinimumSize(260, 200);
++        this->streamDock_ = new StreamDockWindow(this, this->mainSplitter_);
++        this->streamDock_->hide();
++
++        this->mainSplitter_->addWidget(this->notebook_);
++        this->mainSplitter_->addWidget(this->streamDock_);
++        this->mainSplitter_->setStretchFactor(0, 0);
++        this->mainSplitter_->setStretchFactor(1, 1);
++
++        QObject::connect(this->streamDock_, &StreamDockWindow::showRequested,
++                         this, [this]() {
++                             this->setStreamDockVisible(true);
++                         });
++        QObject::connect(this->streamDock_, &StreamDockWindow::hideRequested,
++                         this, [this]() {
++                             this->setStreamDockVisible(false);
++                         });
++        QObject::connect(this->streamDock_,
++                         &StreamDockWindow::layoutSettingsChanged, this,
++                         [this](bool resizeWin) {
++                             this->applyStreamDockLayout(resizeWin);
++                         });
++        QObject::connect(
++            this->mainSplitter_, &QSplitter::splitterMoved, this,
++            [this](int, int) {
++                if (!this->streamDock_ || !this->streamDock_->isVisible())
++                {
++                    return;
++                }
++                auto *s = getSettings();
++                if (this->mainSplitter_->orientation() == Qt::Horizontal)
++                {
++                    s->moltorinoStreamDockWidth.setValue(
++                        std::max(220, this->streamDock_->width()));
++                }
++                else
++                {
++                    s->moltorinoStreamDockHeight.setValue(
++                        std::max(140, this->streamDock_->height()));
++                }
++            });
+ 
+-    layout->setContentsMargins(0, 0, 0, 0);
++        this->styleMainSplitter();
++        layout->addWidget(this->mainSplitter_);
++    }
++    else
++    {
++        layout->addWidget(this->notebook_);
++    }
++
++    this->getLayoutContainer()->setLayout(layout);
+ 
+     this->notebook_->setAllowUserTabManagement(true);
+     this->notebook_->setShowAddButton(true);
+ }
+ 
++void Window::styleMainSplitter()
++{
++    if (!this->mainSplitter_)
++    {
++        return;
++    }
++    auto *theme = getTheme();
++    const QString border = theme->splits.header.border.name();
++    const QString accent = theme->tabs.selected.line.regular.name();
++    this->mainSplitter_->setStyleSheet(QStringLiteral(
++        "QSplitter::handle { background: %1; }"
++        "QSplitter::handle:hover { background: %2; }")
++                                           .arg(border, accent));
++}
++
++void Window::setStreamDockVisible(bool visible)
++{
++    if (!this->mainSplitter_ || !this->streamDock_)
++    {
++        return;
++    }
++
++    if (visible)
++    {
++        if (this->streamDock_->isVisible())
++        {
++            return;
++        }
++        this->preDockChatRect_ = this->geometry();
++        this->streamDockExpanded_ = false;
++        this->streamDock_->show();
++        this->applyStreamDockLayout(true);
++        return;
++    }
++
++    if (!this->streamDock_->isVisible())
++    {
++        return;
++    }
++
++    auto *s = getSettings();
++    if (this->mainSplitter_->orientation() == Qt::Horizontal)
++    {
++        s->moltorinoStreamDockWidth.setValue(
++            std::max(220, this->streamDock_->width()));
++    }
++    else
++    {
++        s->moltorinoStreamDockHeight.setValue(
++            std::max(140, this->streamDock_->height()));
++    }
++
++    this->streamDock_->hide();
++
++    if (this->streamDockExpanded_ && !this->isMaximized())
++    {
++        const QRect cur = this->geometry();
++        if (this->expandedDockSide_ == "left" ||
++            this->expandedDockSide_ == "right")
++        {
++            const int liveChatW =
++                this->notebook_ ? this->notebook_->width() : 0;
++            const int chatW = std::max(
++                260, liveChatW > 200 ? liveChatW : this->preDockChatRect_.width());
++            const int newX = (this->expandedDockSide_ == "left")
++                                 ? (cur.x() + (cur.width() - chatW))
++                                 : cur.x();
++            this->setGeometry(newX, cur.y(), chatW, cur.height());
++        }
++        else if (this->expandedDockSide_ == "top" ||
++                 this->expandedDockSide_ == "bottom")
++        {
++            const int liveChatH =
++                this->notebook_ ? this->notebook_->height() : 0;
++            const int chatH = std::max(
++                200, liveChatH > 150 ? liveChatH : this->preDockChatRect_.height());
++            const int newY = (this->expandedDockSide_ == "top")
++                                 ? (cur.y() + (cur.height() - chatH))
++                                 : cur.y();
++            this->setGeometry(cur.x(), newY, cur.width(), chatH);
++        }
++        this->streamDockExpanded_ = false;
++    }
++}
++
++void Window::applyStreamDockLayout(bool resizeWindow)
++{
++    if (!this->mainSplitter_ || !this->streamDock_ ||
++        !this->streamDock_->isVisible())
++    {
++        return;
++    }
++
++    auto *s = getSettings();
++    QString mode = s->moltorinoStreamDockMode.getValue();
++    if (mode != "left" && mode != "top" && mode != "bottom" && mode != "right")
++    {
++        mode = QStringLiteral("right");
++    }
++
++    const bool horizontal = (mode == "right" || mode == "left");
++    const bool dockFirst = (mode == "left" || mode == "top");
++
++    this->mainSplitter_->setOrientation(horizontal ? Qt::Horizontal
++                                                   : Qt::Vertical);
++    if (dockFirst)
++    {
++        if (this->mainSplitter_->indexOf(this->streamDock_) != 0)
++        {
++            this->mainSplitter_->insertWidget(0, this->streamDock_);
++        }
++        this->mainSplitter_->setStretchFactor(0, 1);
++        this->mainSplitter_->setStretchFactor(1, 0);
++    }
++    else
++    {
++        if (this->mainSplitter_->indexOf(this->notebook_) != 0)
++        {
++            this->mainSplitter_->insertWidget(0, this->notebook_);
++        }
++        this->mainSplitter_->setStretchFactor(0, 0);
++        this->mainSplitter_->setStretchFactor(1, 1);
++    }
++
++    const int handleW = this->mainSplitter_->handleWidth();
++    const int desiredPane =
++        horizontal
++            ? std::clamp(s->moltorinoStreamDockWidth.getValue(), 220, 3840)
++            : std::clamp(s->moltorinoStreamDockHeight.getValue(), 140, 2160);
++
++    if (resizeWindow && !this->isMaximized())
++    {
++        const QRect cur = this->geometry();
++        // Always derive live chat position & dimensions from the current window
++        // so moving Moltorino before changing dock side/preset never teleports it!
++        int curChatX = cur.x();
++        int curChatY = cur.y();
++        int curChatW = this->preDockChatRect_.isValid()
++                           ? this->preDockChatRect_.width()
++                           : cur.width();
++        int curChatH = this->preDockChatRect_.isValid()
++                           ? this->preDockChatRect_.height()
++                           : cur.height();
++        if (this->streamDockExpanded_)
++        {
++            if (this->expandedDockSide_ == "left" ||
++                this->expandedDockSide_ == "right")
++            {
++                const int nw = this->notebook_ ? this->notebook_->width() : 0;
++                if (nw > 200)
++                {
++                    curChatW = nw;
++                }
++                if (this->expandedDockSide_ == "left")
++                {
++                    curChatX = cur.x() + (cur.width() - curChatW);
++                }
++                curChatH = cur.height();
++            }
++            else if (this->expandedDockSide_ == "top" ||
++                     this->expandedDockSide_ == "bottom")
++            {
++                const int nh = this->notebook_ ? this->notebook_->height() : 0;
++                if (nh > 150)
++                {
++                    curChatH = nh;
++                }
++                if (this->expandedDockSide_ == "top")
++                {
++                    curChatY = cur.y() + (cur.height() - curChatH);
++                }
++                curChatW = cur.width();
++            }
++        }
++        else
++        {
++            curChatW = cur.width();
++            curChatH = cur.height();
++        }
++        this->preDockChatRect_ = QRect(curChatX, curChatY, curChatW, curChatH);
++
++        QRect avail;
++        if (QScreen *scr = QGuiApplication::screenAt(cur.center()))
++        {
++            avail = scr->availableGeometry();
++        }
++
++        if (horizontal)
++        {
++            const int chatW = std::max(260, curChatW);
++            const int chatH = std::max(200, curChatH);
++            int newW = chatW + handleW + desiredPane;
++            if (avail.isValid())
++            {
++                newW = std::min(newW, avail.width());
++            }
++            const int maxPane = std::max(220, newW - 260 - handleW);
++            const int actualPane = std::clamp(desiredPane, 220, maxPane);
++            const int actualChatW = std::max(260, newW - actualPane - handleW);
++            const int grewBy = std::max(0, newW - chatW);
++            int newX = (mode == "left") ? (curChatX - grewBy) : curChatX;
++            if (avail.isValid())
++            {
++                newX = std::clamp(
++                    newX, avail.left(),
++                    std::max(avail.left(), avail.right() - newW + 1));
++            }
++            this->setGeometry(newX, curChatY, newW, chatH);
++            this->mainSplitter_->setSizes(
++                dockFirst ? QList<int>{actualPane, actualChatW}
++                          : QList<int>{actualChatW, actualPane});
++            this->streamDockExpanded_ = (grewBy > 0);
++        }
++        else
++        {
++            const int chatW = std::max(260, curChatW);
++            const int chatH = std::max(200, curChatH);
++            int newH = chatH + handleW + desiredPane;
++            if (avail.isValid())
++            {
++                newH = std::min(newH, avail.height());
++            }
++            const int maxPane = std::max(140, newH - 200 - handleW);
++            const int actualPane = std::clamp(desiredPane, 140, maxPane);
++            const int actualChatH = std::max(200, newH - actualPane - handleW);
++            const int grewBy = std::max(0, newH - chatH);
++            int newY = (mode == "top") ? (curChatY - grewBy) : curChatY;
++            if (avail.isValid())
++            {
++                newY = std::clamp(
++                    newY, avail.top(),
++                    std::max(avail.top(), avail.bottom() - newH + 1));
++            }
++            this->setGeometry(curChatX, newY, chatW, newH);
++            this->mainSplitter_->setSizes(
++                dockFirst ? QList<int>{actualPane, actualChatH}
++                          : QList<int>{actualChatH, actualPane});
++            this->streamDockExpanded_ = (grewBy > 0);
++        }
++        this->expandedDockSide_ = mode;
++    }
++    else
++    {
++        const int total =
++            horizontal ? this->mainSplitter_->width()
++                       : this->mainSplitter_->height();
++        const int pane =
++            std::clamp(desiredPane, horizontal ? 220 : 140,
++                       std::max(horizontal ? 220 : 140, total - 280));
++        const int chat = std::max(260, total - pane - handleW);
++        this->mainSplitter_->setSizes(
++            dockFirst ? QList<int>{pane, chat} : QList<int>{chat, pane});
++    }
++}
++
+ void Window::addCustomTitlebarButtons()
+ {
+     if (!this->hasCustomWindowFrame())
+@@ -268,6 +657,12 @@ void Window::addCustomTitlebarButtons()
+ 
+     initMoltorinoUpdateButton(*update, [] {}, this->signalHolder_);
+ 
++    auto *streamBtn = this->addTitleBarLabel([] {
++        getApp()->getWindows()->toggleStreamDock();
++    });
++    streamBtn->setText(QStringLiteral("stream"));
++    streamBtn->setToolTip(QStringLiteral("Toggle built-in low-latency stream window"));
++
+     this->userLabel_ = this->addTitleBarLabel([this] {
+         getApp()->getWindows()->showAccountSelectPopup(
+             this->userLabel_->mapToGlobal(
+@@ -317,6 +712,11 @@ void Window::updateStreamerModeIcon()
+ void Window::themeChangedEvent()
+ {
+     this->updateStreamerModeIcon();
++    this->styleMainSplitter();
++    if (this->streamDock_)
++    {
++        this->streamDock_->applyMoltorinoStyles();
++    }
+     BaseWindow::themeChangedEvent();
+ }
+ 
+diff --git a/src/widgets/Window.hpp b/src/widgets/Window.hpp
+index 5fd0aa6..2068051 100644
+--- a/src/widgets/Window.hpp
++++ b/src/widgets/Window.hpp
+@@ -10,6 +10,8 @@
+ #include <pajlada/signals/signal.hpp>
+ #include <pajlada/signals/signalholder.hpp>
+ 
++class QSplitter;
++
+ namespace chatterino {
+ 
+ class PixmapButton;
+@@ -17,6 +19,7 @@ class LabelButton;
+ class Theme;
+ class UpdateDialog;
+ class SplitNotebook;
++class StreamDockWindow;
+ class Channel;
+ 
+ /**
+@@ -33,6 +36,11 @@ public:
+ 
+     WindowType getType();
+     SplitNotebook &getNotebook();
++    QRect getLayoutBounds() const;
++
++    void openInStreamDock(const QString &displayName, const QString &targetUrl);
++    void toggleStreamDock();
++    void closeStreamDock();
+ 
+     pajlada::Signals::NoArgSignal closed;
+ 
+@@ -48,12 +56,20 @@ private:
+             &actions);
+     void addShortcuts() override;
+     void addLayout();
++    void setStreamDockVisible(bool visible);
++    void applyStreamDockLayout(bool resizeWindow);
++    void styleMainSplitter();
+     void onAccountSelected();
+     void addMenuBar();
+ 
+     WindowType type_;
+ 
+     SplitNotebook *notebook_;
++    QSplitter *mainSplitter_ = nullptr;
++    StreamDockWindow *streamDock_ = nullptr;
++    bool streamDockExpanded_ = false;
++    QString expandedDockSide_;
++    QRect preDockChatRect_;
+     LabelButton *userLabel_ = nullptr;
+     std::shared_ptr<UpdateDialog> updateDialogHandle_;
+ 
+diff --git a/src/widgets/helper/ChannelView.cpp b/src/widgets/helper/ChannelView.cpp
+index 4938755..1418b10 100644
+--- a/src/widgets/helper/ChannelView.cpp
++++ b/src/widgets/helper/ChannelView.cpp
+@@ -7060,16 +7060,43 @@ void ChannelView::mouseReleaseEvent(QMouseEvent *event)
+                 switch (type)
+                 {
+                     case Channel::Type::TwitchWhispers:
+-                    case Channel::Type::TwitchLive:
+                         QDesktopServices::openUrl(
+                             QUrl(u"https://www.twitch.tv/" % userName));
+                         break;
++                    case Channel::Type::TwitchLive:
++                        if (getSettings()
++                                ->moltorinoStreamDockMiddleClick.getValue())
++                        {
++                            getApp()->getWindows()->openInStreamDock(userName,
++                                                                     userName);
++                        }
++                        else
++                        {
++                            QDesktopServices::openUrl(
++                                QUrl(u"https://www.twitch.tv/" % userName));
++                        }
++                        break;
+                     case Channel::Type::TwitchMentions:
+                     case Channel::Type::TwitchActivity:
+                         openTwitchUsercard(layout->getMessage()->channelName,
+                                            userName);
+                         break;
+                     default:
++                        if (this->channel_->getName() == "/livern")
++                        {
++                            if (getSettings()
++                                    ->moltorinoStreamDockMiddleClick.getValue())
++                            {
++                                getApp()->getWindows()->openInStreamDock(
++                                    userName, userName);
++                            }
++                            else
++                            {
++                                QDesktopServices::openUrl(
++                                    QUrl(u"https://www.twitch.tv/" % userName));
++                            }
++                            break;
++                        }
+                         openTwitchUsercard(this->channel_->getName(), userName);
+                         break;
+                 }
+diff --git a/src/widgets/helper/NotebookTab.cpp b/src/widgets/helper/NotebookTab.cpp
+index c4a2063..529f228 100644
+--- a/src/widgets/helper/NotebookTab.cpp
++++ b/src/widgets/helper/NotebookTab.cpp
+@@ -2140,6 +2140,23 @@ void NotebookTab::mouseReleaseEvent(QMouseEvent *event)
+     {
+         if (this->rect().contains(event->pos()))
+         {
++            if (getSettings()->moltorinoStreamDockMiddleClickTab.getValue())
++            {
++                if (auto *container = dynamic_cast<SplitContainer *>(this->page))
++                {
++                    if (auto *split = container->getSelectedSplit())
++                    {
++                        split->openInStreamDock();
++                        return;
++                    }
++                    const auto splits = container->getSplits();
++                    if (!splits.empty() && splits.front() != nullptr)
++                    {
++                        splits.front()->openInStreamDock();
++                        return;
++                    }
++                }
++            }
+             removeThisPage();
+         }
+     }
+diff --git a/src/widgets/splits/Split.cpp b/src/widgets/splits/Split.cpp
+index 1d0f390..dd295d5 100644
+--- a/src/widgets/splits/Split.cpp
++++ b/src/widgets/splits/Split.cpp
+@@ -3091,6 +3091,44 @@ void Split::openInBrowser()
+     }
+ }
+ 
++void Split::openInStreamDock()
++{
++    auto channel = this->getSelectedChannel();
++
++    if (auto *twitchChannel = dynamic_cast<TwitchChannel *>(channel.get()))
++    {
++        const QString name = twitchChannel->getName();
++        getApp()->getWindows()->openInStreamDock(name, name);
++        return;
++    }
++    if (auto *kc = dynamic_cast<KickChannel *>(channel.get()))
++    {
++        getApp()->getWindows()->openInStreamDock(
++            kc->slug(), "https://kick.com/" + kc->slug());
++        return;
++    }
++    if (auto *youtube = dynamic_cast<YouTubeChannel *>(channel.get()))
++    {
++        const auto url = youtube->browserUrl();
++        if (url.isValid())
++        {
++            getApp()->getWindows()->openInStreamDock(youtube->getName(),
++                                                     url.toString());
++        }
++        return;
++    }
++    if (auto *tiktok = dynamic_cast<TikTokChannel *>(channel.get()))
++    {
++        const auto url = tiktok->browserUrl();
++        if (url.isValid())
++        {
++            getApp()->getWindows()->openInStreamDock(tiktok->getName(),
++                                                     url.toString());
++        }
++        return;
++    }
++}
++
+ void Split::openWhispersInBrowser()
+ {
+     auto userName = getApp()->getAccounts()->twitch.getCurrent()->getUserName();
+diff --git a/src/widgets/splits/Split.hpp b/src/widgets/splits/Split.hpp
+index 578a651..7243643 100644
+--- a/src/widgets/splits/Split.hpp
++++ b/src/widgets/splits/Split.hpp
+@@ -264,6 +264,7 @@ public Q_SLOTS:
+     void showOverlayWindow();
+     void clear();
+     void openInBrowser();
++    void openInStreamDock();
+     void openModViewInBrowser();
+     void openWhispersInBrowser();
+     void openBrowserPlayer();
+diff --git a/src/widgets/splits/SplitHeader.cpp b/src/widgets/splits/SplitHeader.cpp
+index 29f2fe6..c8f1c81 100644
+--- a/src/widgets/splits/SplitHeader.cpp
++++ b/src/widgets/splits/SplitHeader.cpp
+@@ -936,6 +936,8 @@ std::unique_ptr<QMenu> SplitHeader::createMainMenu()
+     if (twitchChannel || kickChannel || youtubeChannel ||
+         selected->isTikTokChannel())
+     {
++        menu->addAction("Open stream in mini player", this->split_,
++                        &Split::openInStreamDock);
+         menu->addAction(
+             OPEN_IN_BROWSER,
+             h->getDisplaySequence(HotkeyCategory::Split, "openInBrowser"),
+@@ -2445,7 +2447,14 @@ void SplitHeader::mousePressEvent(QMouseEvent *event)
+         break;
+ 
+         case Qt::MiddleButton: {
+-            this->split_->openInBrowser();
++            if (getSettings()->moltorinoStreamDockMiddleClick.getValue())
++            {
++                this->split_->openInStreamDock();
++            }
++            else
++            {
++                this->split_->openInBrowser();
++            }
+         }
+         break;
+ 

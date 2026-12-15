@@ -1,0 +1,23 @@
+﻿# Runtime DLLs & binaries
+*.dll
+*.exe
+*.pdb
+runtime/
+
+# Rust build outputs
+target/
+*-target/
+
+# Local machine-specific build config
+env.ps1
+rust-engine/.cargo/config.toml
+
+# Upstream checkout & local build outputs
+Moltorino/
+Moltorino-build/
+dist/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/

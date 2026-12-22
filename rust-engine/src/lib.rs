@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+mod fmp4_demux;
 mod http;
 mod native_player;
 mod timeutil;
@@ -11,7 +12,7 @@ use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use twitch::{spawn_stream_worker, BackendMode, StreamPipe, StreamTarget};
+use twitch::{spawn_stream_worker, BackendMode, SeekHub, StreamPipe, StreamTarget};
 use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
 #[cfg(test)]
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -42,11 +43,23 @@ pub struct MoltoTelemetry {
     pub status: [c_char; 48],
 }
 
+#[repr(C)]
+pub struct MoltoTimeline {
+    pub start_ms: u64,
+    pub position_ms: u64,
+    pub end_ms: u64,
+    pub is_vod: i32,
+    pub is_seekable: i32,
+    pub is_behind_live: i32,
+}
+
 pub struct MoltoPlayer {
     target: StreamTarget,
     player: NativePlayer,
     pipe: Arc<StreamPipe>,
+    hub: Arc<SeekHub>,
     stop: Arc<AtomicBool>,
+    seg_cancel: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     desired_quality: String,
     backend: i32,
@@ -116,7 +129,9 @@ pub extern "C" fn molto_player_create(
     };
 
     let pipe = StreamPipe::new();
+    let hub = SeekHub::new(pipe.clone(), 0);
     let stop = Arc::new(AtomicBool::new(false));
+    let seg_cancel = Arc::new(AtomicBool::new(false));
     let paused_flag = Arc::new(AtomicBool::new(false));
     let mode = if backend == 1 {
         BackendMode::StreamlinkLowLatency
@@ -132,7 +147,9 @@ pub extern "C" fn molto_player_create(
         q.clone(),
         mode,
         pipe.clone(),
+        hub.clone(),
         stop.clone(),
+        seg_cancel.clone(),
         paused_flag.clone(),
     );
     player.load_pipe(pipe.clone());
@@ -143,7 +160,9 @@ pub extern "C" fn molto_player_create(
         target,
         player,
         pipe,
+        hub,
         stop,
+        seg_cancel,
         paused_flag,
         desired_quality: q,
         backend,
@@ -162,6 +181,8 @@ pub extern "C" fn molto_player_destroy(p: *mut MoltoPlayer) {
     }
     let mut mp = unsafe { Box::from_raw(p) };
     mp.stop.store(true, Ordering::SeqCst);
+    mp.seg_cancel.store(true, Ordering::SeqCst);
+    mp.hub.shutdown();
     mp.pipe.close();
     mp.player.stop();
     drop(mp);
@@ -201,10 +222,12 @@ pub extern "C" fn molto_player_set_paused(p: *mut MoltoPlayer, paused: i32) {
             mp.pause_started_at = None;
             mp.paused = false;
             mp.paused_flag.store(false, Ordering::SeqCst);
-            if long_pause {
+            let is_vod = mp.pipe.is_vod.load(Ordering::Relaxed) || mp.hub.is_vod();
+            let is_behind_live = mp.hub.is_behind_live();
+            if long_pause && !is_vod && !is_behind_live {
                 let q = mp.desired_quality.clone();
                 let b = mp.backend;
-                reload_internal(mp, q, b);
+                reload_internal(mp, q, b, 0);
             } else {
                 mp.player.set_paused(false);
             }
@@ -260,7 +283,144 @@ pub extern "C" fn molto_player_reload(p: *mut MoltoPlayer, quality: *const c_cha
             s
         }
     };
-    reload_internal(mp, q, backend);
+    reload_internal(mp, q, backend, 0);
+}
+
+#[no_mangle]
+pub extern "C" fn molto_player_get_timeline(p: *mut MoltoPlayer, out: *mut MoltoTimeline) -> i32 {
+    let (Some(mp), Some(t)) = (unsafe { p.as_ref() }, unsafe { out.as_mut() }) else {
+        return 0;
+    };
+    let info = mp.hub.timeline(mp.player.get_playback_elapsed_ms());
+    t.start_ms = info.start_ms;
+    t.position_ms = info.position_ms;
+    t.end_ms = info.end_ms;
+    t.is_vod = if info.is_vod { 1 } else { 0 };
+    t.is_seekable = if info.is_seekable { 1 } else { 0 };
+    t.is_behind_live = if info.is_behind_live { 1 } else { 0 };
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn molto_player_seek(p: *mut MoltoPlayer, target_ms: u64) -> i32 {
+    let Some(mp) = (unsafe { p.as_mut() }) else {
+        return 0;
+    };
+    if seek_to_ms_internal(mp, target_ms) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn molto_player_seek_relative(p: *mut MoltoPlayer, delta_ms: i64) -> i32 {
+    let Some(mp) = (unsafe { p.as_mut() }) else {
+        return 0;
+    };
+    match mp
+        .hub
+        .resolve_relative_target(mp.player.get_playback_elapsed_ms(), delta_ms)
+    {
+        Ok(Some(target_ms)) => {
+            if seek_to_ms_internal(mp, target_ms) {
+                1
+            } else {
+                0
+            }
+        }
+        Ok(None) => {
+            if seek_live_internal(mp) {
+                1
+            } else {
+                0
+            }
+        }
+        Err(()) => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn molto_player_seek_live(p: *mut MoltoPlayer) -> i32 {
+    let Some(mp) = (unsafe { p.as_mut() }) else {
+        return 0;
+    };
+    if seek_live_internal(mp) {
+        1
+    } else {
+        0
+    }
+}
+
+fn seek_to_ms_internal(mp: &mut MoltoPlayer, target_ms: u64) -> bool {
+    let tl = mp.hub.timeline(mp.player.get_playback_elapsed_ms());
+    if !tl.is_seekable {
+        return false;
+    }
+
+    mp.paused = false;
+    mp.pause_started_at = None;
+    mp.paused_flag.store(false, Ordering::SeqCst);
+    mp.catching_up = false;
+    mp.desync_ticks = 0;
+    mp.player.set_paused(false);
+    mp.player.set_speed(1.0);
+
+    if tl.is_vod {
+        let new_pipe = StreamPipe::fork_metadata_from(&mp.pipe, "VOD");
+        let new_seg_cancel = Arc::new(AtomicBool::new(false));
+        let old_pipe = std::mem::replace(&mut mp.pipe, new_pipe.clone());
+        let old_seg_cancel = std::mem::replace(&mut mp.seg_cancel, new_seg_cancel.clone());
+        let ok = mp.hub.request_vod_seek(
+            target_ms,
+            new_pipe.clone(),
+            new_seg_cancel,
+            &old_pipe,
+            &old_seg_cancel,
+        );
+        if !ok {
+            return false;
+        }
+        mp.player.load_pipe(new_pipe);
+        true
+    } else {
+        if target_ms.saturating_add(2500) >= tl.end_ms {
+            if tl.is_behind_live {
+                return seek_live_internal(mp);
+            }
+            return true;
+        }
+        let new_pipe = StreamPipe::fork_metadata_from(&mp.pipe, "DVR");
+        let old_pipe = std::mem::replace(&mut mp.pipe, new_pipe.clone());
+        old_pipe.close();
+        mp.player.load_pipe(new_pipe.clone());
+        SeekHub::start_live_dvr_seek(
+            &mp.hub,
+            target_ms,
+            new_pipe,
+            mp.stop.clone(),
+            mp.paused_flag.clone(),
+        )
+    }
+}
+
+fn seek_live_internal(mp: &mut MoltoPlayer) -> bool {
+    if mp.hub.is_vod() {
+        return false;
+    }
+    mp.paused = false;
+    mp.pause_started_at = None;
+    mp.paused_flag.store(false, Ordering::SeqCst);
+    mp.catching_up = false;
+    mp.desync_ticks = 0;
+    mp.player.set_paused(false);
+    mp.player.set_speed(1.0);
+
+    let new_pipe = StreamPipe::fork_metadata_from(&mp.pipe, "LIVE");
+    let old_pipe = std::mem::replace(&mut mp.pipe, new_pipe.clone());
+    old_pipe.close();
+    mp.player.load_pipe(new_pipe.clone());
+    mp.hub.return_to_live(new_pipe)
 }
 
 #[no_mangle]
@@ -273,7 +433,12 @@ pub extern "C" fn molto_player_cycle_quality(
     let Some(mp) = (unsafe { p.as_mut() }) else {
         return 0;
     };
-    let variants = mp.pipe.variants.lock().unwrap().clone();
+    let variants = mp
+        .pipe
+        .variants
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let cur = mp.desired_quality.to_lowercase();
     let next_q = if !variants.is_empty() {
         if variants.len() <= 1 {
@@ -302,7 +467,14 @@ pub extern "C" fn molto_player_cycle_quality(
         }
     };
 
-    reload_internal(mp, next_q.clone(), backend);
+    let resume_vod_ms = if mp.hub.is_vod() {
+        mp.hub
+            .timeline(mp.player.get_playback_elapsed_ms())
+            .position_ms
+    } else {
+        0
+    };
+    reload_internal(mp, next_q.clone(), backend, resume_vod_ms);
     if !out_buf.is_null() && out_len > 0 {
         let slice = unsafe { std::slice::from_raw_parts_mut(out_buf, out_len) };
         copy_cstr(slice, &next_q);
@@ -310,12 +482,21 @@ pub extern "C" fn molto_player_cycle_quality(
     1
 }
 
-fn reload_internal(mp: &mut MoltoPlayer, new_quality: String, backend: i32) {
+fn reload_internal(
+    mp: &mut MoltoPlayer,
+    new_quality: String,
+    backend: i32,
+    initial_vod_seek_ms: u64,
+) {
     mp.stop.store(true, Ordering::SeqCst);
+    mp.seg_cancel.store(true, Ordering::SeqCst);
+    mp.hub.shutdown();
     mp.pipe.close();
 
     let new_pipe = StreamPipe::new();
+    let new_hub = SeekHub::new(new_pipe.clone(), initial_vod_seek_ms);
     let new_stop = Arc::new(AtomicBool::new(false));
+    let new_seg_cancel = Arc::new(AtomicBool::new(false));
     let new_paused = Arc::new(AtomicBool::new(false));
     let mode = if backend == 1 {
         BackendMode::StreamlinkLowLatency
@@ -326,7 +507,9 @@ fn reload_internal(mp: &mut MoltoPlayer, new_quality: String, backend: i32) {
     mp.desired_quality = new_quality.clone();
     mp.backend = backend;
     mp.pipe = new_pipe.clone();
+    mp.hub = new_hub.clone();
     mp.stop = new_stop.clone();
+    mp.seg_cancel = new_seg_cancel.clone();
     mp.paused_flag = new_paused.clone();
     mp.paused = false;
     mp.pause_started_at = None;
@@ -338,7 +521,9 @@ fn reload_internal(mp: &mut MoltoPlayer, new_quality: String, backend: i32) {
         new_quality,
         mode,
         new_pipe.clone(),
+        new_hub,
         new_stop,
+        new_seg_cancel,
         new_paused,
     );
     mp.player.set_paused(false);
@@ -360,9 +545,13 @@ pub extern "C" fn molto_player_tick(
     let cache_s = mp.player.get_cache_duration();
     let is_buffering = mp.player.is_buffering();
 
+    let is_vod = mp.pipe.is_vod.load(Ordering::Relaxed) || mp.hub.is_vod();
+    let is_behind_live = mp.hub.is_behind_live();
+    let skip_live_resync = is_vod || is_behind_live;
+
     // Auto-resync on PTS discontinuity (ad break / dropped chunk) or sustained A/V drift (>0.85s for 3s)
-    // Never auto-resync while paused by user or within 15s cooldown.
-    if !mp.paused {
+    // Never auto-resync while paused by user, on VOD playback, when rewound in Live DVR, or within 15s cooldown.
+    if !mp.paused && !skip_live_resync {
         let avsync = mp.player.get_avsync().abs();
         if h > 0 && !is_buffering && avsync > 0.85 {
             mp.desync_ticks += 1;
@@ -378,11 +567,14 @@ pub extern "C" fn molto_player_tick(
             mp.last_resync_at = Some(Instant::now());
             let q = mp.desired_quality.clone();
             let b = mp.backend;
-            reload_internal(mp, q, b);
+            reload_internal(mp, q, b, 0);
         }
+    } else if skip_live_resync {
+        mp.desync_ticks = 0;
+        mp.pipe.needs_resync.store(false, Ordering::SeqCst);
     }
 
-    if auto_catchup != 0 && !mp.paused {
+    if auto_catchup != 0 && !mp.paused && !skip_live_resync {
         if cache_s > 2.5 && !mp.catching_up {
             mp.player.set_speed(1.04);
             mp.catching_up = true;
@@ -396,9 +588,23 @@ pub extern "C" fn molto_player_tick(
     }
 
     if let Some(t) = unsafe { out.as_mut() } {
-        let status = mp.pipe.status.lock().unwrap().clone();
-        let quality = mp.pipe.active_quality.lock().unwrap().clone();
-        let edge_ms = mp.pipe.estimated_latency_ms.load(Ordering::Relaxed);
+        let status = mp
+            .pipe
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let quality = mp
+            .pipe
+            .active_quality
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let edge_ms = if is_behind_live {
+            0
+        } else {
+            mp.pipe.estimated_latency_ms.load(Ordering::Relaxed)
+        };
         let cache_ms = (cache_s.max(0.0) * 1000.0) as u64;
         t.width = w as i32;
         t.height = h as i32;
@@ -408,7 +614,11 @@ pub extern "C" fn molto_player_tick(
         } else {
             0
         };
-        t.is_live = if status == "LIVE" { 1 } else { 0 };
+        t.is_live = if !is_behind_live && status == "LIVE" {
+            1
+        } else {
+            0
+        };
         copy_cstr(&mut t.quality, &quality);
         copy_cstr(&mut t.status, &status);
     }

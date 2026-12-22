@@ -646,10 +646,10 @@ index 5653be0..fc0b890 100644
      {
 diff --git a/src/widgets/MoltoEngineApi.hpp b/src/widgets/MoltoEngineApi.hpp
 new file mode 100644
-index 0000000..500e747
+index 0000000..16bf2c2
 --- /dev/null
 +++ b/src/widgets/MoltoEngineApi.hpp
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,197 @@
 +// SPDX-FileCopyrightText: 2026 Contributors to Moltorino
 +// SPDX-License-Identifier: MIT
 +
@@ -677,6 +677,15 @@ index 0000000..500e747
 +    char status[48]{};
 +};
 +
++struct MoltoTimeline {
++    uint64_t startMs{0};
++    uint64_t positionMs{0};
++    uint64_t endMs{0};
++    int32_t isVod{0};
++    int32_t isSeekable{0};
++    int32_t isBehindLive{0};
++};
++
 +class MoltoEngineApi
 +{
 +public:
@@ -700,6 +709,10 @@ index 0000000..500e747
 +                                       char *outBuf, size_t outLen);
 +    using TickFn = void (*)(MoltoPlayer *p, int32_t autoCatchup,
 +                            MoltoTelemetry *out);
++    using GetTimelineFn = int32_t (*)(MoltoPlayer *p, MoltoTimeline *out);
++    using SeekFn = int32_t (*)(MoltoPlayer *p, uint64_t targetMs);
++    using SeekRelativeFn = int32_t (*)(MoltoPlayer *p, int64_t deltaMs);
++    using SeekLiveFn = int32_t (*)(MoltoPlayer *p);
 +
 +    static MoltoEngineApi &instance()
 +    {
@@ -770,6 +783,14 @@ index 0000000..500e747
 +            this->lib_.resolve("molto_player_cycle_quality"));
 +        this->tick =
 +            reinterpret_cast<TickFn>(this->lib_.resolve("molto_player_tick"));
++        this->getTimeline = reinterpret_cast<GetTimelineFn>(
++            this->lib_.resolve("molto_player_get_timeline"));
++        this->seek =
++            reinterpret_cast<SeekFn>(this->lib_.resolve("molto_player_seek"));
++        this->seekRelative = reinterpret_cast<SeekRelativeFn>(
++            this->lib_.resolve("molto_player_seek_relative"));
++        this->seekLive = reinterpret_cast<SeekLiveFn>(
++            this->lib_.resolve("molto_player_seek_live"));
 +
 +        if (!this->init || !this->create || !this->destroy ||
 +            !this->setVolume || !this->setMute || !this->setPaused ||
@@ -811,6 +832,10 @@ index 0000000..500e747
 +    ReloadFn reload = nullptr;
 +    CycleQualityFn cycleQuality = nullptr;
 +    TickFn tick = nullptr;
++    GetTimelineFn getTimeline = nullptr;
++    SeekFn seek = nullptr;
++    SeekRelativeFn seekRelative = nullptr;
++    SeekLiveFn seekLive = nullptr;
 +
 +private:
 +    MoltoEngineApi() = default;
@@ -824,10 +849,10 @@ index 0000000..500e747
 +}  // namespace chatterino
 diff --git a/src/widgets/StreamDockWindow.cpp b/src/widgets/StreamDockWindow.cpp
 new file mode 100644
-index 0000000..281dec5
+index 0000000..b18363f
 --- /dev/null
 +++ b/src/widgets/StreamDockWindow.cpp
-@@ -0,0 +1,1855 @@
+@@ -0,0 +1,2560 @@
 +// SPDX-FileCopyrightText: 2026 Contributors to Moltorino
 +// SPDX-License-Identifier: MIT
 +
@@ -841,13 +866,19 @@ index 0000000..281dec5
 +
 +#include <QContextMenuEvent>
 +#include <QEvent>
++#include <QGuiApplication>
++#include <QIntValidator>
++#include <QKeyEvent>
 +#include <QMenu>
 +#include <QMouseEvent>
 +#include <QPalette>
 +#include <QResizeEvent>
 +#include <QScrollArea>
 +#include <QSplitter>
++#include <QToolTip>
 +#include <QWheelEvent>
++
++#include <functional>
 +
 +#ifdef Q_OS_WIN
 +#    ifndef WIN32_LEAN_AND_MEAN
@@ -948,7 +979,250 @@ index 0000000..281dec5
 +    return QStringLiteral("Grid");
 +}
 +
++constexpr int kSeekSliderMax = 10000;
++
++QString formatClockMs(uint64_t ms)
++{
++    const uint64_t totalSec = ms / 1000;
++    const uint64_t hrs = totalSec / 3600;
++    const uint64_t mins = (totalSec % 3600) / 60;
++    const uint64_t secs = totalSec % 60;
++    if (hrs > 0)
++    {
++        return QStringLiteral("%1:%2:%3")
++            .arg(hrs)
++            .arg(mins, 2, 10, QLatin1Char('0'))
++            .arg(secs, 2, 10, QLatin1Char('0'));
++    }
++    return QStringLiteral("%1:%2")
++        .arg(mins)
++        .arg(secs, 2, 10, QLatin1Char('0'));
++}
++
++uint64_t sliderValToMs(int val, const MoltoTimeline &tl)
++{
++    if (tl.endMs <= tl.startMs)
++    {
++        return tl.startMs;
++    }
++    const double ratio =
++        std::clamp(static_cast<double>(val) / static_cast<double>(kSeekSliderMax),
++                   0.0, 1.0);
++    const uint64_t span = tl.endMs - tl.startMs;
++    return tl.startMs +
++           static_cast<uint64_t>(std::llround(ratio * static_cast<double>(span)));
++}
++
++int msToSliderVal(uint64_t ms, const MoltoTimeline &tl)
++{
++    if (tl.endMs <= tl.startMs)
++    {
++        return kSeekSliderMax;
++    }
++    const uint64_t clamped = std::clamp(ms, tl.startMs, tl.endMs);
++    const double ratio = static_cast<double>(clamped - tl.startMs) /
++                         static_cast<double>(tl.endMs - tl.startMs);
++    return std::clamp(
++        static_cast<int>(std::llround(ratio * static_cast<double>(kSeekSliderMax))),
++        0, kSeekSliderMax);
++}
++
 +}  // namespace
++
++class SeekSlider : public QSlider
++{
++public:
++    explicit SeekSlider(QWidget *parent = nullptr)
++        : QSlider(Qt::Horizontal, parent)
++    {
++        this->setMouseTracking(true);
++    }
++
++    void setHoverFormatter(std::function<QString(int)> fmt)
++    {
++        this->hoverFormatter_ = std::move(fmt);
++    }
++
++    void setWheelStep(int step)
++    {
++        this->wheelStep_ = step;
++    }
++
++protected:
++    int valueForX(double x) const
++    {
++        const double w = static_cast<double>(std::max(1, this->width()));
++        const double ratio = std::clamp(x / w, 0.0, 1.0);
++        return this->minimum() +
++               static_cast<int>(std::llround(
++                   ratio * static_cast<double>(this->maximum() - this->minimum())));
++    }
++
++    void showHoverTip(double localX)
++    {
++        if (!this->hoverFormatter_)
++        {
++            return;
++        }
++        const int val = this->valueForX(localX);
++        const QString text = this->hoverFormatter_(val);
++        if (text.isEmpty())
++        {
++            QToolTip::hideText();
++            return;
++        }
++        const int clampedX = std::clamp(static_cast<int>(std::lround(localX)), 0,
++                                        std::max(1, this->width()));
++        QToolTip::showText(this->mapToGlobal(QPoint(clampedX, -28)), text, this);
++    }
++
++    void mousePressEvent(QMouseEvent *event) override
++    {
++        if (event->button() == Qt::LeftButton)
++        {
++            const int val = this->valueForX(event->position().x());
++            this->setValue(val);
++            this->setSliderDown(true);
++            Q_EMIT this->sliderPressed();
++            Q_EMIT this->sliderMoved(val);
++            this->showHoverTip(event->position().x());
++            event->accept();
++            return;
++        }
++        QSlider::mousePressEvent(event);
++    }
++
++    void mouseMoveEvent(QMouseEvent *event) override
++    {
++        if (this->isSliderDown())
++        {
++            const int val = this->valueForX(event->position().x());
++            this->setValue(val);
++            Q_EMIT this->sliderMoved(val);
++            this->showHoverTip(event->position().x());
++            event->accept();
++            return;
++        }
++        this->showHoverTip(event->position().x());
++        QSlider::mouseMoveEvent(event);
++    }
++
++    void mouseReleaseEvent(QMouseEvent *event) override
++    {
++        if (event->button() == Qt::LeftButton && this->isSliderDown())
++        {
++            const int val = this->valueForX(event->position().x());
++            this->setValue(val);
++            this->setSliderDown(false);
++            Q_EMIT this->sliderReleased();
++            this->showHoverTip(event->position().x());
++            event->accept();
++            return;
++        }
++        QSlider::mouseReleaseEvent(event);
++    }
++
++    void leaveEvent(QEvent *event) override
++    {
++        QToolTip::hideText();
++        QSlider::leaveEvent(event);
++    }
++
++    void wheelEvent(QWheelEvent *event) override
++    {
++        if (this->wheelStep_ > 0)
++        {
++            const int dy = event->angleDelta().y();
++            if (dy != 0)
++            {
++                const int step = ((event->modifiers() & Qt::ShiftModifier) != 0)
++                                     ? (this->wheelStep_ * 5)
++                                     : this->wheelStep_;
++                const int next = std::clamp(
++                    this->value() + (dy > 0 ? step : -step), this->minimum(),
++                    this->maximum());
++                this->setValue(next);
++                if (this->hoverFormatter_)
++                {
++                    QToolTip::showText(
++                        this->mapToGlobal(QPoint(this->width() / 2, -28)),
++                        this->hoverFormatter_(next), this);
++                }
++                event->accept();
++                return;
++            }
++        }
++        QSlider::wheelEvent(event);
++    }
++
++private:
++    std::function<QString(int)> hoverFormatter_;
++    int wheelStep_{0};
++};
++
++class VolPctButton : public QPushButton
++{
++public:
++    explicit VolPctButton(std::function<void(int)> onWheel,
++                          QWidget *parent = nullptr)
++        : QPushButton(parent)
++        , onWheel_(std::move(onWheel))
++    {
++    }
++
++protected:
++    void wheelEvent(QWheelEvent *event) override
++    {
++        const int dy = event->angleDelta().y();
++        if (dy != 0 && this->onWheel_)
++        {
++            const int step =
++                ((event->modifiers() & Qt::ShiftModifier) != 0) ? 5 : 1;
++            this->onWheel_(dy > 0 ? step : -step);
++            event->accept();
++            return;
++        }
++        QPushButton::wheelEvent(event);
++    }
++
++private:
++    std::function<void(int)> onWheel_;
++};
++
++class VolPctLineEdit : public QLineEdit
++{
++public:
++    explicit VolPctLineEdit(std::function<void()> onCancel,
++                            QWidget *parent = nullptr)
++        : QLineEdit(parent)
++        , onCancel_(std::move(onCancel))
++    {
++    }
++
++protected:
++    void keyPressEvent(QKeyEvent *event) override
++    {
++        if (event->key() == Qt::Key_Escape && this->onCancel_)
++        {
++            this->onCancel_();
++            event->accept();
++            return;
++        }
++        QLineEdit::keyPressEvent(event);
++    }
++
++    void focusOutEvent(QFocusEvent *event) override
++    {
++        QLineEdit::focusOutEvent(event);
++        if (this->onCancel_)
++        {
++            this->onCancel_();
++        }
++    }
++
++private:
++    std::function<void()> onCancel_;
++};
 +
 +// =============================================================================
 +// StreamVideoSurface
@@ -1029,7 +1303,14 @@ index 0000000..281dec5
 +    const int dy = event->angleDelta().y();
 +    if (dy != 0)
 +    {
-+        Q_EMIT this->wheelDelta(dy > 0 ? 5 : -5);
++        if ((event->modifiers() & Qt::ShiftModifier) != 0)
++        {
++            Q_EMIT this->seekWheelDelta(dy > 0 ? 10000 : -10000);
++        }
++        else
++        {
++            Q_EMIT this->wheelDelta(dy > 0 ? 5 : -5);
++        }
 +        event->accept();
 +        return;
 +    }
@@ -1119,13 +1400,49 @@ index 0000000..281dec5
 +    this->muteBtn_->setToolTip(QStringLiteral("Mute / Unmute"));
 +    bar->addWidget(this->muteBtn_);
 +
-+    this->volSlider_ = new QSlider(Qt::Horizontal, this->barWidget_);
-+    this->volSlider_->setRange(0, 100);
-+    this->volSlider_->setValue(static_cast<int>(std::round(this->volume_)));
-+    this->volSlider_->setFixedWidth(64);
-+    this->volSlider_->setToolTip(
-+        QStringLiteral("Volume (scroll wheel over video also works)"));
++    auto *volSld = new SeekSlider(this->barWidget_);
++    volSld->setObjectName(QStringLiteral("moltoVolSlider"));
++    volSld->setRange(0, 100);
++    volSld->setValue(static_cast<int>(std::round(this->volume_)));
++    volSld->setFixedWidth(116);
++    volSld->setWheelStep(1);
++    volSld->setHoverFormatter([](int val) {
++        return QStringLiteral("%1%").arg(val);
++    });
++    this->volSlider_ = volSld;
 +    bar->addWidget(this->volSlider_);
++
++    auto *volPctBtn = new VolPctButton(
++        [this](int delta) {
++            this->adjustVolume(delta);
++        },
++        this->barWidget_);
++    volPctBtn->setObjectName(QStringLiteral("moltoVolPctBtn"));
++    volPctBtn->setFixedSize(36, 20);
++    volPctBtn->setToolTip(
++        QStringLiteral("Click to type exact volume % (scroll: ±1%, Shift+scroll: ±5%)"));
++    bar->addWidget(volPctBtn);
++
++    auto *volPctEdit = new VolPctLineEdit(
++        [this]() {
++            if (auto *edit = this->barWidget_->findChild<QLineEdit *>(
++                    QStringLiteral("moltoVolPctEdit")))
++            {
++                edit->setVisible(false);
++            }
++            if (auto *btn = this->barWidget_->findChild<QPushButton *>(
++                    QStringLiteral("moltoVolPctBtn")))
++            {
++                btn->setVisible(this->width() >= 215);
++            }
++        },
++        this->barWidget_);
++    volPctEdit->setObjectName(QStringLiteral("moltoVolPctEdit"));
++    volPctEdit->setFixedSize(36, 20);
++    volPctEdit->setAlignment(Qt::AlignCenter);
++    volPctEdit->setValidator(new QIntValidator(0, 100, volPctEdit));
++    volPctEdit->setVisible(false);
++    bar->addWidget(volPctEdit);
 +
 +    this->qualityBtn_ = new QPushButton(shortQuality(this->desiredQuality_),
 +                                        this->barWidget_);
@@ -1159,15 +1476,102 @@ index 0000000..281dec5
 +    this->videoSurface_ = new StreamVideoSurface(this);
 +    root->addWidget(this->videoSurface_, 1);
 +
++    // Bottom timeline / scrub bar (shown automatically for VODs and live DVR buffer)
++    this->seekBarWidget_ = new QWidget(this);
++    this->seekBarWidget_->setFixedHeight(32);
++    auto *seekBar = new QHBoxLayout(this->seekBarWidget_);
++    seekBar->setContentsMargins(6, 3, 8, 3);
++    seekBar->setSpacing(6);
++
++    this->seekBackBtn_ = new QPushButton(QStringLiteral("-10s"), this->seekBarWidget_);
++    this->seekBackBtn_->setFixedSize(38, 24);
++    this->seekBackBtn_->setToolTip(
++        QStringLiteral("Rewind 10s (Shift-click: -30s)"));
++    seekBar->addWidget(this->seekBackBtn_);
++
++    this->seekSlider_ = new SeekSlider(this->seekBarWidget_);
++    this->seekSlider_->setFixedHeight(24);
++    this->seekSlider_->setCursor(Qt::PointingHandCursor);
++    this->seekSlider_->setRange(0, kSeekSliderMax);
++    this->seekSlider_->setValue(kSeekSliderMax);
++    this->seekSlider_->setHoverFormatter([this](int val) -> QString {
++        if (this->lastTimeline_.isSeekable == 0)
++        {
++            return QString();
++        }
++        const uint64_t targetMs = sliderValToMs(val, this->lastTimeline_);
++        if (this->lastTimeline_.isVod != 0)
++        {
++            return formatClockMs(targetMs);
++        }
++        const uint64_t behind = (this->lastTimeline_.endMs > targetMs)
++                                    ? (this->lastTimeline_.endMs - targetMs)
++                                    : 0;
++        if (behind < 2500)
++        {
++            return QStringLiteral("LIVE");
++        }
++        return QStringLiteral("-%1").arg(formatClockMs(behind));
++    });
++    seekBar->addWidget(this->seekSlider_, 1);
++
++    this->seekFwdBtn_ = new QPushButton(QStringLiteral("+10s"), this->seekBarWidget_);
++    this->seekFwdBtn_->setFixedSize(38, 24);
++    this->seekFwdBtn_->setToolTip(
++        QStringLiteral("Forward 10s (Shift-click: +30s)"));
++    seekBar->addWidget(this->seekFwdBtn_);
++
++    this->seekTimeLabel_ = new QLabel(QStringLiteral("LIVE"), this->seekBarWidget_);
++    this->seekTimeLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
++    seekBar->addWidget(this->seekTimeLabel_, 0);
++
++    this->seekBarWidget_->setVisible(false);
++    root->addWidget(this->seekBarWidget_, 0);
++
 +    for (auto *w : this->findChildren<QWidget *>())
 +    {
-+        w->setFocusPolicy(Qt::NoFocus);
++        if (qobject_cast<QLineEdit *>(w) != nullptr)
++        {
++            w->setFocusPolicy(Qt::ClickFocus);
++        }
++        else
++        {
++            w->setFocusPolicy(Qt::NoFocus);
++        }
 +    }
++
++    QObject::connect(volPctBtn, &QPushButton::clicked, this,
++                     [this, volPctBtn, volPctEdit]() {
++                         const int pct =
++                             (this->muted_ || this->volume_ <= 0.5)
++                                 ? 0
++                                 : static_cast<int>(std::round(this->volume_));
++                         volPctBtn->setVisible(false);
++                         volPctEdit->setText(QString::number(pct));
++                         volPctEdit->setVisible(true);
++                         volPctEdit->setFocus();
++                         volPctEdit->selectAll();
++                     });
++
++    QObject::connect(volPctEdit, &QLineEdit::returnPressed, this,
++                     [this, volPctEdit]() {
++                         bool ok = false;
++                         const int val = volPctEdit->text().trimmed().toInt(&ok);
++                         if (ok)
++                         {
++                             this->volSlider_->setValue(std::clamp(val, 0, 100));
++                         }
++                         volPctEdit->clearFocus();
++                     });
 +
 +    // Wire signals
 +    QObject::connect(this->videoSurface_, &StreamVideoSurface::wheelDelta, this,
 +                     [this](int delta) {
 +                         this->adjustVolume(delta);
++                     });
++    QObject::connect(this->videoSurface_, &StreamVideoSurface::seekWheelDelta,
++                     this, [this](int64_t deltaMs) {
++                         this->seekRelativeMs(deltaMs);
 +                     });
 +    QObject::connect(this->videoSurface_, &StreamVideoSurface::doubleClicked,
 +                     this, [this]() {
@@ -1247,11 +1651,63 @@ index 0000000..281dec5
 +        {
 +            return;
 +        }
++        auto &api = MoltoEngineApi::instance();
++        if (this->lastTimeline_.isVod == 0 &&
++            this->lastTimeline_.isBehindLive != 0 && api.seekLive != nullptr)
++        {
++            if (api.seekLive(this->player_) != 0)
++            {
++                this->paused_ = false;
++                this->pauseBtn_->setText(QStringLiteral("||"));
++                return;
++            }
++        }
 +        const QByteArray q = this->desiredQuality_.toUtf8();
-+        MoltoEngineApi::instance().reload(this->player_, q.constData(),
-+                                          this->backend_);
++        api.reload(this->player_, q.constData(), this->backend_);
 +        this->paused_ = false;
 +        this->pauseBtn_->setText(QStringLiteral("||"));
++    });
++
++    QObject::connect(this->seekBackBtn_, &QPushButton::clicked, this, [this]() {
++        const bool shift =
++            (QGuiApplication::keyboardModifiers() & Qt::ShiftModifier) != 0;
++        this->seekRelativeMs(shift ? -30000 : -10000);
++    });
++
++    QObject::connect(this->seekFwdBtn_, &QPushButton::clicked, this, [this]() {
++        const bool shift =
++            (QGuiApplication::keyboardModifiers() & Qt::ShiftModifier) != 0;
++        this->seekRelativeMs(shift ? 30000 : 10000);
++    });
++
++    QObject::connect(this->seekSlider_, &QSlider::sliderPressed, this, [this]() {
++        this->userScrubbing_ = true;
++    });
++
++    QObject::connect(this->seekSlider_, &QSlider::sliderMoved, this,
++                     [this](int val) {
++                         this->updateSeekPreviewLabel(val);
++                     });
++
++    QObject::connect(this->seekSlider_, &QSlider::sliderReleased, this, [this]() {
++        this->userScrubbing_ = false;
++        if (!this->player_ || this->lastTimeline_.isSeekable == 0)
++        {
++            return;
++        }
++        const int val = this->seekSlider_->value();
++        if (this->lastTimeline_.isVod == 0 && val >= kSeekSliderMax - 80 &&
++            MoltoEngineApi::instance().seekLive != nullptr)
++        {
++            if (this->lastTimeline_.isBehindLive != 0)
++            {
++                MoltoEngineApi::instance().seekLive(this->player_);
++                this->paused_ = false;
++                this->pauseBtn_->setText(QStringLiteral("||"));
++            }
++            return;
++        }
++        this->seekToMs(sliderValToMs(val, this->lastTimeline_));
 +    });
 +
 +    QObject::connect(this->pauseBtn_, &QPushButton::clicked, this, [this]() {
@@ -1336,9 +1792,16 @@ index 0000000..281dec5
 +
 +void StreamTileWidget::updateVolumeUi()
 +{
-+    this->muteBtn_->setText(
-+        (this->muted_ || this->volume_ <= 0.5) ? QStringLiteral("Mut")
-+                                               : QStringLiteral("Vol"));
++    const bool effectivelyMuted = (this->muted_ || this->volume_ <= 0.5);
++    this->muteBtn_->setText(effectivelyMuted ? QStringLiteral("Mut")
++                                             : QStringLiteral("Vol"));
++    if (auto *btn = this->barWidget_->findChild<QPushButton *>(
++            QStringLiteral("moltoVolPctBtn")))
++    {
++        const int pct =
++            effectivelyMuted ? 0 : static_cast<int>(std::round(this->volume_));
++        btn->setText(QStringLiteral("%1%").arg(pct));
++    }
 +}
 +
 +void StreamTileWidget::setBrightness(double brightness)
@@ -1373,9 +1836,214 @@ index 0000000..281dec5
 +{
 +    // Always keep live dot, streamer name, Mute, Quality, Pause, and Close (x) visible & unclipped!
 +    const int w = this->width();
-+    this->volSlider_->setVisible(w >= 300);
++    if (w >= 360)
++    {
++        this->volSlider_->setFixedWidth(116);
++        this->volSlider_->setVisible(true);
++    }
++    else if (w >= 275)
++    {
++        this->volSlider_->setFixedWidth(84);
++        this->volSlider_->setVisible(true);
++    }
++    else
++    {
++        this->volSlider_->setVisible(false);
++    }
++
++    auto *volEdit = this->barWidget_->findChild<QLineEdit *>(
++        QStringLiteral("moltoVolPctEdit"));
++    const bool editingPct = (volEdit != nullptr && volEdit->isVisible());
++    if (auto *volBtn = this->barWidget_->findChild<QPushButton *>(
++            QStringLiteral("moltoVolPctBtn")))
++    {
++        volBtn->setVisible(!editingPct && w >= 215);
++    }
++
 +    this->syncBtn_->setVisible(w >= 235);
 +    this->soloBtn_->setVisible(this->soloEligible_ && w >= 195);
++    if (this->seekBackBtn_ && this->seekFwdBtn_)
++    {
++        const bool showSkip = (w >= 195);
++        this->seekBackBtn_->setVisible(showSkip);
++        this->seekFwdBtn_->setVisible(showSkip);
++    }
++}
++
++void StreamTileWidget::seekToMs(uint64_t targetMs)
++{
++    auto &api = MoltoEngineApi::instance();
++    if (!this->player_ || api.seek == nullptr)
++    {
++        return;
++    }
++    if (api.seek(this->player_, targetMs) != 0)
++    {
++        this->paused_ = false;
++        this->pauseBtn_->setText(QStringLiteral("||"));
++    }
++}
++
++void StreamTileWidget::seekRelativeMs(int64_t deltaMs)
++{
++    auto &api = MoltoEngineApi::instance();
++    if (!this->player_ || api.seekRelative == nullptr)
++    {
++        return;
++    }
++    if (api.seekRelative(this->player_, deltaMs) != 0)
++    {
++        this->paused_ = false;
++        this->pauseBtn_->setText(QStringLiteral("||"));
++    }
++}
++
++void StreamTileWidget::updateSeekPreviewLabel(int sliderVal)
++{
++    const uint64_t targetMs = sliderValToMs(sliderVal, this->lastTimeline_);
++    QString text;
++    if (this->lastTimeline_.isVod != 0)
++    {
++        if (this->width() >= 250)
++        {
++            text = QStringLiteral("%1 / %2").arg(
++                formatClockMs(targetMs),
++                formatClockMs(this->lastTimeline_.endMs));
++        }
++        else
++        {
++            text = formatClockMs(targetMs);
++        }
++    }
++    else
++    {
++        const uint64_t behind = (this->lastTimeline_.endMs > targetMs)
++                                    ? (this->lastTimeline_.endMs - targetMs)
++                                    : 0;
++        if (behind < 2500)
++        {
++            text = QStringLiteral("LIVE");
++        }
++        else
++        {
++            text = QStringLiteral("-%1").arg(formatClockMs(behind));
++        }
++    }
++    if (text != this->lastTimeLabelText_)
++    {
++        this->lastTimeLabelText_ = text;
++        this->seekTimeLabel_->setText(text);
++    }
++}
++
++void StreamTileWidget::updateTimelineUi(const MoltoTimeline &tl)
++{
++    this->lastTimeline_ = tl;
++    const bool showBar = (tl.isSeekable != 0);
++    if (showBar != this->lastSeekBarVisible_)
++    {
++        this->lastSeekBarVisible_ = showBar;
++        this->seekBarWidget_->setVisible(showBar);
++        if (this->videoSurface_)
++        {
++            this->videoSurface_->syncNativeGeometry();
++        }
++    }
++
++    const int vodState = (tl.isVod != 0) ? 1 : 0;
++    const int behindState = (tl.isVod == 0 && tl.isBehindLive != 0) ? 1 : 0;
++    if (vodState != this->lastVodBtnState_ ||
++        behindState != this->lastBehindLiveState_)
++    {
++        this->lastVodBtnState_ = vodState;
++        this->lastBehindLiveState_ = behindState;
++        if (vodState != 0)
++        {
++            this->syncBtn_->setText(QStringLiteral("Rld"));
++            this->syncBtn_->setToolTip(QStringLiteral("Reload VOD"));
++            this->syncBtn_->setStyleSheet(QString());
++        }
++        else if (behindState != 0)
++        {
++            auto *theme = getTheme();
++            const QString accent = theme->tabs.selected.line.regular.name();
++            this->syncBtn_->setText(QStringLiteral("Live"));
++            this->syncBtn_->setToolTip(
++                QStringLiteral("Jump back to live edge (preserves rewind buffer)"));
++            this->syncBtn_->setStyleSheet(
++                QStringLiteral("border-color: %1; color: %1; font-weight: 600;")
++                    .arg(accent));
++        }
++        else
++        {
++            this->syncBtn_->setText(QStringLiteral("Live"));
++            this->syncBtn_->setToolTip(QStringLiteral("Jump to live edge"));
++            this->syncBtn_->setStyleSheet(QString());
++        }
++    }
++
++    if (!showBar)
++    {
++        return;
++    }
++
++    const bool canFwd = (tl.isVod != 0) || (tl.isBehindLive != 0);
++    this->seekFwdBtn_->setEnabled(canFwd);
++
++    if (this->userScrubbing_)
++    {
++        return;
++    }
++
++    const int sliderVal = (tl.isVod == 0 && tl.isBehindLive == 0)
++                              ? kSeekSliderMax
++                              : msToSliderVal(tl.positionMs, tl);
++    if (this->seekSlider_->value() != sliderVal)
++    {
++        this->seekSlider_->blockSignals(true);
++        this->seekSlider_->setValue(sliderVal);
++        this->seekSlider_->blockSignals(false);
++    }
++
++    QString labelText;
++    if (tl.isVod != 0)
++    {
++        if (this->width() >= 250)
++        {
++            labelText = QStringLiteral("%1 / %2").arg(
++                formatClockMs(tl.positionMs), formatClockMs(tl.endMs));
++        }
++        else
++        {
++            labelText = formatClockMs(tl.positionMs);
++        }
++    }
++    else if (tl.isBehindLive != 0)
++    {
++        const uint64_t behind =
++            (tl.endMs > tl.positionMs) ? (tl.endMs - tl.positionMs) : 0;
++        labelText = QStringLiteral("-%1").arg(formatClockMs(behind));
++    }
++    else
++    {
++        const uint64_t bufSpan =
++            (tl.endMs > tl.startMs) ? (tl.endMs - tl.startMs) : 0;
++        if (this->width() >= 260 && bufSpan >= 2000)
++        {
++            labelText =
++                QStringLiteral("LIVE · %1").arg(formatClockMs(bufSpan));
++        }
++        else
++        {
++            labelText = QStringLiteral("LIVE");
++        }
++    }
++
++    if (labelText != this->lastTimeLabelText_)
++    {
++        this->lastTimeLabelText_ = labelText;
++        this->seekTimeLabel_->setText(labelText);
++    }
 +}
 +
 +void StreamTileWidget::showVideoContextMenu(const QPoint &globalPos)
@@ -1392,7 +2060,9 @@ index 0000000..281dec5
 +    QObject::connect(qualAct, &QAction::triggered, this->qualityBtn_,
 +                     &QPushButton::click);
 +
-+    auto *liveAct = menu.addAction(QStringLiteral("Jump to Live Edge"));
++    auto *liveAct = menu.addAction(
++        this->lastTimeline_.isVod != 0 ? QStringLiteral("Reload VOD")
++                                       : QStringLiteral("Jump to Live Edge"));
 +    QObject::connect(liveAct, &QAction::triggered, this->syncBtn_,
 +                     &QPushButton::click);
 +
@@ -1400,6 +2070,32 @@ index 0000000..281dec5
 +        this->paused_ ? QStringLiteral("Resume") : QStringLiteral("Pause"));
 +    QObject::connect(pauseAct, &QAction::triggered, this->pauseBtn_,
 +                     &QPushButton::click);
++
++    if (this->lastTimeline_.isSeekable != 0)
++    {
++        menu.addSeparator();
++        auto *rw10 = menu.addAction(QStringLiteral("Rewind 10s"));
++        QObject::connect(rw10, &QAction::triggered, this, [this]() {
++            this->seekRelativeMs(-10000);
++        });
++        auto *rw30 = menu.addAction(QStringLiteral("Rewind 30s"));
++        QObject::connect(rw30, &QAction::triggered, this, [this]() {
++            this->seekRelativeMs(-30000);
++        });
++
++        const bool canFwd = (this->lastTimeline_.isVod != 0) ||
++                            (this->lastTimeline_.isBehindLive != 0);
++        auto *fw10 = menu.addAction(QStringLiteral("Forward 10s"));
++        fw10->setEnabled(canFwd);
++        QObject::connect(fw10, &QAction::triggered, this, [this]() {
++            this->seekRelativeMs(10000);
++        });
++        auto *fw30 = menu.addAction(QStringLiteral("Forward 30s"));
++        fw30->setEnabled(canFwd);
++        QObject::connect(fw30, &QAction::triggered, this, [this]() {
++            this->seekRelativeMs(30000);
++        });
++    }
 +
 +    if (this->soloEligible_)
 +    {
@@ -1438,7 +2134,17 @@ index 0000000..281dec5
 +        this->videoSurface_->syncNativeGeometry();
 +    }
 +    MoltoTelemetry tel{};
-+    MoltoEngineApi::instance().tick(this->player_, autoCatchup ? 1 : 0, &tel);
++    auto &api = MoltoEngineApi::instance();
++    api.tick(this->player_, autoCatchup ? 1 : 0, &tel);
++
++    if (api.getTimeline != nullptr)
++    {
++        MoltoTimeline tl{};
++        if (api.getTimeline(this->player_, &tl) != 0)
++        {
++            this->updateTimelineUi(tl);
++        }
++    }
 +
 +    const int roundedFps =
 +        (tel.height > 0) ? static_cast<int>(std::round(tel.fps)) : 0;
@@ -1534,6 +2240,8 @@ index 0000000..281dec5
 +{
 +    this->lastDotColor_.clear();
 +    this->lastTelLive_ = -1;
++    this->lastBehindLiveState_ = -1;
++    this->lastVodBtnState_ = -1;
 +    auto *theme = getTheme();
 +    const QString hdrBg = theme->splits.header.background.name();
 +    const QString border = theme->splits.header.border.name();
@@ -1547,11 +2255,28 @@ index 0000000..281dec5
 +        "QLabel { background: transparent; border: none; color: %3; font-size: 11px; }"
 +        "QPushButton { background: %4; color: %3; border: 1px solid %2; border-radius: 0px; font-size: 11px; padding: 0px 2px; }"
 +        "QPushButton:hover { background: %5; border-color: %6; }"
-+        "QSlider::groove:horizontal { height: 4px; background: %4; border: 1px solid %2; }"
++        "QLineEdit { background: %4; color: %3; border: 1px solid %6; border-radius: 0px; font-size: 11px; padding: 0px 1px; }"
++        "QSlider::groove:horizontal { height: 6px; background: %4; border: 1px solid %2; }"
 +        "QSlider::sub-page:horizontal { background: %6; }"
-+        "QSlider::handle:horizontal { width: 8px; margin: -3px 0; background: %3; border: 1px solid %2; }")
++        "QSlider::handle:horizontal { width: 10px; margin: -4px 0; background: %3; border: 1px solid %2; }")
 +                                        .arg(hdrBg, border, text, btnBg,
 +                                             btnHover, accent));
++
++    if (this->seekBarWidget_)
++    {
++        this->seekBarWidget_->setStyleSheet(QStringLiteral(
++            "QWidget { background: %1; border-top: 1px solid %2; color: %3; }"
++            "QLabel { background: transparent; border: none; color: %3; font-size: 11px; }"
++            "QPushButton { background: %4; color: %3; border: 1px solid %2; border-radius: 0px; font-size: 11px; padding: 0px 4px; }"
++            "QPushButton:hover { background: %5; border-color: %6; }"
++            "QPushButton:disabled { color: %2; }"
++            "QSlider::groove:horizontal { height: 10px; background: %4; border: 1px solid %2; }"
++            "QSlider::sub-page:horizontal { background: %6; }"
++            "QSlider::handle:horizontal { width: 14px; margin: -4px 0; background: %3; border: 1px solid %2; }"
++            "QSlider::handle:horizontal:hover { background: %6; border-color: %3; }")
++                                                .arg(hdrBg, border, text, btnBg,
++                                                     btnHover, accent));
++    }
 +}
 +
 +// =============================================================================
@@ -1836,9 +2561,14 @@ index 0000000..281dec5
 +    // Default volume
 +    {
 +        auto *row = makeRow(QStringLiteral("Default Volume:"));
-+        this->sldDefVol_ = new QSlider(Qt::Horizontal, this->settingsPanel_);
-+        this->sldDefVol_->setRange(0, 100);
-+        this->sldDefVol_->setFixedWidth(130);
++        auto *defVol = new SeekSlider(this->settingsPanel_);
++        defVol->setRange(0, 100);
++        defVol->setFixedWidth(130);
++        defVol->setWheelStep(1);
++        defVol->setHoverFormatter([](int val) {
++            return QStringLiteral("%1%").arg(val);
++        });
++        this->sldDefVol_ = defVol;
 +        this->lblDefVol_ = new QLabel(this->settingsPanel_);
 +        this->lblDefVol_->setFixedWidth(36);
 +        QObject::connect(this->sldDefVol_, &QSlider::valueChanged, this, [this](int val) {
@@ -2685,10 +3415,10 @@ index 0000000..281dec5
 +}  // namespace chatterino
 diff --git a/src/widgets/StreamDockWindow.hpp b/src/widgets/StreamDockWindow.hpp
 new file mode 100644
-index 0000000..bc5c748
+index 0000000..296354a
 --- /dev/null
 +++ b/src/widgets/StreamDockWindow.hpp
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,255 @@
 +// SPDX-FileCopyrightText: 2026 Contributors to Moltorino
 +// SPDX-License-Identifier: MIT
 +
@@ -2714,6 +3444,7 @@ index 0000000..bc5c748
 +namespace chatterino {
 +
 +class Window;
++class SeekSlider;
 +
 +class StreamVideoSurface : public QWidget
 +{
@@ -2729,6 +3460,7 @@ index 0000000..bc5c748
 +
 +Q_SIGNALS:
 +    void wheelDelta(int delta);
++    void seekWheelDelta(int64_t deltaMs);
 +    void doubleClicked();
 +    void contextMenuRequested(const QPoint &globalPos);
 +    void winIdChanged(int64_t newWinId);
@@ -2782,6 +3514,10 @@ index 0000000..bc5c748
 +    void startPlayer();
 +    void updateVolumeUi();
 +    void updateAdaptiveBar();
++    void updateTimelineUi(const MoltoTimeline &tl);
++    void updateSeekPreviewLabel(int sliderVal);
++    void seekToMs(uint64_t targetMs);
++    void seekRelativeMs(int64_t deltaMs);
 +    void showVideoContextMenu(const QPoint &globalPos);
 +    void adjustVolume(int delta);
 +
@@ -2808,6 +3544,13 @@ index 0000000..bc5c748
 +    QByteArray lastTelStatus_;
 +    QByteArray lastTelQuality_;
 +
++    MoltoTimeline lastTimeline_{};
++    bool userScrubbing_{false};
++    bool lastSeekBarVisible_{false};
++    QString lastTimeLabelText_;
++    int lastBehindLiveState_{-1};
++    int lastVodBtnState_{-1};
++
 +    StreamVideoSurface *videoSurface_ = nullptr;
 +    QWidget *barWidget_ = nullptr;
 +    QLabel *liveDot_ = nullptr;
@@ -2819,6 +3562,12 @@ index 0000000..bc5c748
 +    QPushButton *pauseBtn_ = nullptr;
 +    QPushButton *soloBtn_ = nullptr;
 +    QPushButton *closeBtn_ = nullptr;
++
++    QWidget *seekBarWidget_ = nullptr;
++    QPushButton *seekBackBtn_ = nullptr;
++    SeekSlider *seekSlider_ = nullptr;
++    QPushButton *seekFwdBtn_ = nullptr;
++    QLabel *seekTimeLabel_ = nullptr;
 +};
 +
 +/// Embedded single-window stream pane inside Moltorino's main Window.

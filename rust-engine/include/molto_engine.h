@@ -17,6 +17,15 @@ struct MoltoTelemetry {
     char status[48];
 };
 
+struct MoltoTimeline {
+    uint64_t start_ms;
+    uint64_t position_ms;
+    uint64_t end_ms;
+    int32_t is_vod;
+    int32_t is_seekable;
+    int32_t is_behind_live;
+};
+
 int32_t molto_engine_init(const char *dll_search_dir);
 void molto_engine_trim_memory(void);
 
@@ -48,5 +57,9 @@ void molto_player_tick(
     MoltoPlayer *p,
     int32_t auto_catchup,
     MoltoTelemetry *out);
+int32_t molto_player_get_timeline(MoltoPlayer *p, MoltoTimeline *out);
+int32_t molto_player_seek(MoltoPlayer *p, uint64_t target_ms);
+int32_t molto_player_seek_relative(MoltoPlayer *p, int64_t delta_ms);
+int32_t molto_player_seek_live(MoltoPlayer *p);
 
 }  // extern "C"

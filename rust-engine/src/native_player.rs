@@ -2,6 +2,7 @@
 //! Zero `libmpv-2.dll`, zero FFmpeg, zero ANGLE/libplacebo/shaderc/LuaJIT!
 //! Uses a single shared ID3D11Device across all concurrent streams for minimal RAM & CPU.
 
+use super::fmp4_demux::Fmp4Demuxer;
 use super::ts_demux::{DemuxPacket, TsDemuxer, VideoCodec};
 use super::twitch::StreamPipe;
 use std::collections::VecDeque;
@@ -9,10 +10,10 @@ use std::mem::ManuallyDrop;
 use std::sync::atomic::{
     AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{Interface, GUID};
+use windows::core::{Interface, GUID, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 #[cfg(not(test))]
 use windows::Win32::Foundation::DXGI_STATUS_OCCLUDED;
@@ -84,6 +85,57 @@ use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, IsIconic, IsWindowVis
 const CLSID_CMS_H264_DECODER_MFT: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
 const CLSID_CMS_AAC_DEC_MFT: GUID = GUID::from_u128(0x32d186a7_218f_4c75_8876_dd77273a8999);
 
+const DXGI_ERR_DEVICE_REMOVED: HRESULT = HRESULT(0x887A_0005u32 as i32);
+const DXGI_ERR_DEVICE_HUNG: HRESULT = HRESULT(0x887A_0006u32 as i32);
+const DXGI_ERR_DEVICE_RESET: HRESULT = HRESULT(0x887A_0007u32 as i32);
+const DXGI_ERR_DRIVER_INTERNAL: HRESULT = HRESULT(0x887A_0020u32 as i32);
+
+#[inline]
+fn is_device_removed_hr(hr: HRESULT) -> bool {
+    matches!(
+        hr,
+        DXGI_ERR_DEVICE_REMOVED
+            | DXGI_ERR_DEVICE_HUNG
+            | DXGI_ERR_DEVICE_RESET
+            | DXGI_ERR_DRIVER_INTERNAL
+    )
+}
+
+#[inline]
+unsafe fn is_gpu_device_removed(gpu: &SharedGpu) -> bool {
+    gpu.device.GetDeviceRemovedReason().is_err()
+}
+
+enum GpuError {
+    DeviceRemoved(String),
+    Other(String),
+}
+
+impl GpuError {
+    #[inline]
+    fn is_device_removed(&self) -> bool {
+        matches!(self, Self::DeviceRemoved(_))
+    }
+}
+
+unsafe fn map_gpu_err(gpu: &SharedGpu, ctx: &str, err: windows::core::Error) -> GpuError {
+    let msg = format!("{ctx}: {err}");
+    if is_device_removed_hr(err.code()) || is_gpu_device_removed(gpu) {
+        GpuError::DeviceRemoved(msg)
+    } else {
+        GpuError::Other(msg)
+    }
+}
+
+unsafe fn map_gpu_hr(gpu: &SharedGpu, ctx: &str, hr: HRESULT) -> GpuError {
+    let msg = format!("{ctx}: {hr:?}");
+    if is_device_removed_hr(hr) || is_gpu_device_removed(gpu) {
+        GpuError::DeviceRemoved(msg)
+    } else {
+        GpuError::Other(msg)
+    }
+}
+
 /// Single process-wide shared D3D11 Device + DXGI Device Manager (shared across ALL streams!).
 struct SharedGpu {
     device: ID3D11Device,
@@ -100,7 +152,8 @@ unsafe impl Send for SharedGpu {}
 unsafe impl Sync for SharedGpu {}
 
 static MF_READY: OnceLock<Result<(), String>> = OnceLock::new();
-static SHARED_GPU: OnceLock<Result<SharedGpu, String>> = OnceLock::new();
+static SHARED_GPU: RwLock<Option<Arc<SharedGpu>>> = RwLock::new(None);
+static GPU_INIT_LOCK: Mutex<()> = Mutex::new(());
 static ACTIVE_NATIVE_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
 fn ensure_mf_started() -> Result<(), String> {
@@ -114,9 +167,8 @@ fn ensure_mf_started() -> Result<(), String> {
     }
 }
 
-fn shared_gpu() -> Result<&'static SharedGpu, String> {
-    ensure_mf_started()?;
-    let res = SHARED_GPU.get_or_init(|| unsafe {
+fn create_shared_gpu() -> Result<Arc<SharedGpu>, String> {
+    unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let feature_levels = [
             D3D_FEATURE_LEVEL_11_1,
@@ -170,7 +222,7 @@ fn shared_gpu() -> Result<&'static SharedGpu, String> {
             .ResetDevice(&device, reset_token)
             .map_err(|e| format!("ResetDevice: {e}"))?;
 
-        Ok(SharedGpu {
+        Ok(Arc::new(SharedGpu {
             device,
             context,
             video_device,
@@ -178,13 +230,46 @@ fn shared_gpu() -> Result<&'static SharedGpu, String> {
             dxgi_factory,
             dxgi_manager,
             blt_lock: Mutex::new(()),
-        })
-    });
-
-    match res {
-        Ok(g) => Ok(g),
-        Err(e) => Err(e.clone()),
+        }))
     }
+}
+
+fn shared_gpu() -> Result<Arc<SharedGpu>, String> {
+    ensure_mf_started()?;
+    {
+        let guard = SHARED_GPU.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref gpu) = *guard {
+            return Ok(Arc::clone(gpu));
+        }
+    }
+    let _init_guard = GPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let guard = SHARED_GPU.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref gpu) = *guard {
+            return Ok(Arc::clone(gpu));
+        }
+    }
+    let created = create_shared_gpu()?;
+    let mut guard = SHARED_GPU.write().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(Arc::clone(&created));
+    Ok(created)
+}
+
+/// Invalidates the process-wide SharedGpu after a GPU TDR / DXGI_ERROR_DEVICE_REMOVED,
+/// clearing the cached Arc ONLY if it still points to `failed` (safe under concurrent recovery).
+fn invalidate_shared_gpu(failed: &Arc<SharedGpu>, force: bool) -> bool {
+    let removed = force || unsafe { is_gpu_device_removed(failed) };
+    if !removed {
+        return false;
+    }
+    let _init_guard = GPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = SHARED_GPU.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref cur) = *guard {
+        if Arc::ptr_eq(cur, failed) {
+            *guard = None;
+        }
+    }
+    true
 }
 
 pub fn ensure_native_ready() -> Result<(), String> {
@@ -200,12 +285,21 @@ pub fn trim_gpu_memory() {
     if ACTIVE_NATIVE_SESSIONS.load(Ordering::Acquire) > 0 {
         return;
     }
-    if let Some(Ok(gpu)) = SHARED_GPU.get() {
-        let _g = gpu.blt_lock.lock().ok();
+    let gpu_opt = SHARED_GPU
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(gpu) = gpu_opt {
+        let _g = gpu.blt_lock.lock().unwrap_or_else(|e| e.into_inner());
         if ACTIVE_NATIVE_SESSIONS.load(Ordering::Acquire) > 0 {
             return;
         }
         unsafe {
+            if is_gpu_device_removed(&gpu) {
+                drop(_g);
+                invalidate_shared_gpu(&gpu, true);
+                return;
+            }
             gpu.context.ClearState();
             gpu.context.Flush();
             if let Ok(dxgi3) = gpu.device.cast::<IDXGIDevice3>() {
@@ -247,18 +341,42 @@ impl<T> BoundedQueue<T> {
     }
 
     fn close(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.closed = true;
         self.not_empty.notify_all();
         self.not_full.notify_all();
     }
 
+    fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
+    fn pts_span_ms(&self, get_pts_us: impl Fn(&T) -> i64) -> u32 {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.buf.len() < 2 {
+            return 0;
+        }
+        let mut min_pts = i64::MAX;
+        let mut max_pts = i64::MIN;
+        for item in &g.buf {
+            let p = get_pts_us(item);
+            if p < min_pts {
+                min_pts = p;
+            }
+            if p > max_pts {
+                max_pts = p;
+            }
+        }
+        let span_us = max_pts.saturating_sub(min_pts).clamp(0, 60_000_000);
+        (span_us / 1000) as u32
+    }
+
     fn push(&self, item: T, sess_stop: &AtomicBool, sh: &NativeShared) -> bool {
         let wake_pop = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             while g.buf.len() >= self.cap && !g.closed && !should_stop(sess_stop, sh) {
                 g.waiting_push = true;
-                g = self.not_full.wait(g).unwrap();
+                g = self.not_full.wait(g).unwrap_or_else(|e| e.into_inner());
             }
             g.waiting_push = false;
             if g.closed || should_stop(sess_stop, sh) {
@@ -279,10 +397,13 @@ impl<T> BoundedQueue<T> {
 
     fn pop_timeout(&self, timeout: Duration) -> Option<Option<T>> {
         let (res, wake_push) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.buf.is_empty() && !g.closed {
                 g.waiting_pop = true;
-                let (ng, _) = self.not_empty.wait_timeout(g, timeout).unwrap();
+                let (ng, _) = self
+                    .not_empty
+                    .wait_timeout(g, timeout)
+                    .unwrap_or_else(|e| e.into_inner());
                 g = ng;
                 g.waiting_pop = false;
             }
@@ -306,7 +427,7 @@ impl<T> BoundedQueue<T> {
 
     fn try_pop(&self) -> Option<T> {
         let (item, wake_push) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let item = g.buf.pop_front();
             let w = item.is_some() && g.waiting_push;
             if w {
@@ -318,6 +439,16 @@ impl<T> BoundedQueue<T> {
             self.not_full.notify_one();
         }
         item
+    }
+}
+
+/// RAII guard ensuring a BoundedQueue is closed on every exit path (including early MFT/COM errors)
+/// so producer/demux threads can never deadlock waiting on a dead consumer.
+struct QueueCloseGuard<T>(Arc<BoundedQueue<T>>);
+
+impl<T> Drop for QueueCloseGuard<T> {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -403,6 +534,7 @@ struct NativeShared {
     frames_presented: AtomicU64,
     avsync_ms: AtomicI64,
     cache_ms: AtomicU32,
+    media_pts_ms: AtomicI64,
     audio_anchor: Mutex<Option<AudioClockAnchor>>,
 }
 
@@ -423,36 +555,51 @@ impl NativeShared {
             frames_presented: AtomicU64::new(0),
             avsync_ms: AtomicI64::new(0),
             cache_ms: AtomicU32::new(0),
+            media_pts_ms: AtomicI64::new(0),
             audio_anchor: Mutex::new(None),
         })
     }
 
     fn set_audio_clock(&self, pts_us: i64, speed: f64) {
-        if let Ok(mut g) = self.audio_anchor.lock() {
-            *g = Some(AudioClockAnchor {
-                wall: Instant::now(),
-                pts_us,
-                speed,
-            });
-        }
+        self.media_pts_ms
+            .store(pts_us.max(0) / 1000, Ordering::Relaxed);
+        let mut g = self.audio_anchor.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(AudioClockAnchor {
+            wall: Instant::now(),
+            pts_us,
+            speed,
+        });
     }
 
     fn clear_audio_clock(&self) {
-        if let Ok(mut g) = self.audio_anchor.lock() {
-            *g = None;
-        }
+        let mut g = self.audio_anchor.lock().unwrap_or_else(|e| e.into_inner());
+        *g = None;
     }
 
     fn read_audio_clock_us(&self) -> Option<i64> {
-        self.audio_anchor
-            .lock()
-            .ok()
-            .and_then(|g| g.map(|a| a.current_pts_us(Instant::now())))
+        let g = self.audio_anchor.lock().unwrap_or_else(|e| e.into_inner());
+        g.map(|a| a.current_pts_us(Instant::now()))
     }
+}
+
+fn compute_total_cache_ms(
+    wasapi_buf_ms: u32,
+    aud_q_span_ms: u32,
+    vid_q_span_ms: u32,
+    pipe_buffered_bytes: usize,
+    bitrate_bps: u64,
+) -> u64 {
+    let queue_span_ms = aud_q_span_ms.max(vid_q_span_ms) as u64;
+    let eff_bitrate = bitrate_bps.max(500_000);
+    let pipe_queued_ms = (pipe_buffered_bytes as u64).saturating_mul(8_000) / eff_bitrate;
+    (wasapi_buf_ms as u64)
+        .saturating_add(queue_span_ms)
+        .saturating_add(pipe_queued_ms)
 }
 
 struct SessionHandles {
     stop: Arc<AtomicBool>,
+    pipe: Arc<StreamPipe>,
     vid_q: Arc<BoundedQueue<VideoEsPkt>>,
     aud_q: Arc<BoundedQueue<AudioEsPkt>>,
     threads: Vec<std::thread::JoinHandle<()>>,
@@ -503,6 +650,7 @@ impl NativePlayer {
         self.shared.fps_x100.store(0, Ordering::Relaxed);
         self.shared.avsync_ms.store(0, Ordering::Relaxed);
         self.shared.cache_ms.store(0, Ordering::Relaxed);
+        self.shared.media_pts_ms.store(0, Ordering::Relaxed);
         self.shared.clear_audio_clock();
 
         let sess_stop = Arc::new(AtomicBool::new(false));
@@ -556,6 +704,7 @@ impl NativePlayer {
 
         self.session = Some(SessionHandles {
             stop: sess_stop,
+            pipe,
             vid_q,
             aud_q,
             threads,
@@ -611,8 +760,27 @@ impl NativePlayer {
         self.shared.avsync_ms.load(Ordering::Relaxed) as f64 / 1000.0
     }
 
+    pub fn get_playback_elapsed_ms(&self) -> u64 {
+        if let Some(ac_us) = self.shared.read_audio_clock_us() {
+            (ac_us.max(0) / 1000) as u64
+        } else {
+            self.shared.media_pts_ms.load(Ordering::Relaxed).max(0) as u64
+        }
+    }
+
     pub fn get_cache_duration(&self) -> f64 {
-        self.shared.cache_ms.load(Ordering::Relaxed) as f64 / 1000.0
+        let wasapi_ms = self.shared.cache_ms.load(Ordering::Relaxed);
+        if let Some(ref sess) = self.session {
+            let vid_span_ms = sess.vid_q.pts_span_ms(|p| p.pts_us);
+            let aud_span_ms = sess.aud_q.pts_span_ms(|p| p.pts_us);
+            let pipe_bytes = sess.pipe.buffered_bytes();
+            let bitrate_bps = sess.pipe.estimated_bitrate_bps();
+            compute_total_cache_ms(wasapi_ms, aud_span_ms, vid_span_ms, pipe_bytes, bitrate_bps)
+                as f64
+                / 1000.0
+        } else {
+            wasapi_ms as f64 / 1000.0
+        }
     }
 
     pub fn is_buffering(&self) -> bool {
@@ -648,6 +816,111 @@ fn should_stop(sess_stop: &AtomicBool, sh: &NativeShared) -> bool {
     sess_stop.load(Ordering::Relaxed) || sh.stop.load(Ordering::Relaxed)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamContainer {
+    MpegTs,
+    Fmp4,
+}
+
+fn sniff_container_format(header: &[u8]) -> Option<StreamContainer> {
+    if header.is_empty() {
+        return None;
+    }
+    if header[0] == 0x47 {
+        return Some(StreamContainer::MpegTs);
+    }
+    if header.len() >= 8 {
+        if matches!(&header[4..8], b"ftyp" | b"styp" | b"moov" | b"sidx" | b"moof") {
+            return Some(StreamContainer::Fmp4);
+        }
+        return Some(StreamContainer::MpegTs);
+    }
+    None
+}
+
+enum ActiveDemuxer {
+    Ts(TsDemuxer),
+    Fmp4(Fmp4Demuxer),
+}
+
+impl ActiveDemuxer {
+    fn from_container(kind: StreamContainer) -> Self {
+        match kind {
+            StreamContainer::MpegTs => Self::Ts(TsDemuxer::new()),
+            StreamContainer::Fmp4 => Self::Fmp4(Fmp4Demuxer::new()),
+        }
+    }
+
+    fn push_bytes(&mut self, data: &[u8], out: &mut Vec<DemuxPacket>) {
+        match self {
+            Self::Ts(d) => d.push_bytes(data, out),
+            Self::Fmp4(d) => d.push_bytes(data, out),
+        }
+    }
+}
+
+/// Dispatches demuxed packets to live queues. Drops packets for a single closed track without
+/// blocking the remaining live track; returns `false` once both queues are closed or stop is set.
+fn dispatch_demux_packets(
+    pkts: &mut Vec<DemuxPacket>,
+    vid_q: &BoundedQueue<VideoEsPkt>,
+    aud_q: &BoundedQueue<AudioEsPkt>,
+    sess_stop: &AtomicBool,
+    sh: &NativeShared,
+) -> bool {
+    for pkt in pkts.drain(..) {
+        if should_stop(sess_stop, sh) || (vid_q.is_closed() && aud_q.is_closed()) {
+            return false;
+        }
+        match pkt {
+            DemuxPacket::Video {
+                codec,
+                pts_us,
+                dts_us,
+                data,
+            } => {
+                if codec == VideoCodec::H264 && !vid_q.is_closed() {
+                    if !vid_q.push(
+                        VideoEsPkt {
+                            pts_us,
+                            dts_us,
+                            data,
+                        },
+                        sess_stop,
+                        sh,
+                    ) && (should_stop(sess_stop, sh) || aud_q.is_closed())
+                    {
+                        return false;
+                    }
+                }
+            }
+            DemuxPacket::Audio {
+                pts_us,
+                sample_rate,
+                channels,
+                data,
+            } => {
+                if !aud_q.is_closed() {
+                    if !aud_q.push(
+                        AudioEsPkt {
+                            pts_us,
+                            sample_rate,
+                            channels,
+                            data,
+                        },
+                        sess_stop,
+                        sh,
+                    ) && (should_stop(sess_stop, sh) || vid_q.is_closed())
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 fn run_demux_thread(
     pipe: Arc<StreamPipe>,
     vid_q: Arc<BoundedQueue<VideoEsPkt>>,
@@ -655,62 +928,46 @@ fn run_demux_thread(
     sess_stop: Arc<AtomicBool>,
     sh: Arc<NativeShared>,
 ) {
-    let mut demux = TsDemuxer::new();
+    let _vid_close_guard = QueueCloseGuard(vid_q.clone());
+    let _aud_close_guard = QueueCloseGuard(aud_q.clone());
+
+    let mut demux: Option<ActiveDemuxer> = None;
+    let mut sniff_buf: Vec<u8> = Vec::with_capacity(64);
     let mut buf = vec![0u8; 32 * 1024];
     let mut pkts = Vec::with_capacity(32);
 
-    while !should_stop(&sess_stop, &sh) && !pipe.is_closed() {
+    while !should_stop(&sess_stop, &sh)
+        && !pipe.is_closed()
+        && !(vid_q.is_closed() && aud_q.is_closed())
+    {
         let n = pipe.read_blocking(&mut buf);
         if n == 0 {
             break;
         }
+        if should_stop(&sess_stop, &sh) || (vid_q.is_closed() && aud_q.is_closed()) {
+            break;
+        }
+
         pkts.clear();
-        demux.push_bytes(&buf[..n], &mut pkts);
-        for pkt in pkts.drain(..) {
-            if should_stop(&sess_stop, &sh) {
-                break;
-            }
-            match pkt {
-                DemuxPacket::Video {
-                    codec,
-                    pts_us,
-                    dts_us,
-                    data,
-                } => {
-                    if codec == VideoCodec::H264 {
-                        let _ = vid_q.push(
-                            VideoEsPkt {
-                                pts_us,
-                                dts_us,
-                                data,
-                            },
-                            &sess_stop,
-                            &sh,
-                        );
-                    }
-                }
-                DemuxPacket::Audio {
-                    pts_us,
-                    sample_rate,
-                    channels,
-                    data,
-                } => {
-                    let _ = aud_q.push(
-                        AudioEsPkt {
-                            pts_us,
-                            sample_rate,
-                            channels,
-                            data,
-                        },
-                        &sess_stop,
-                        &sh,
-                    );
-                }
+        if let Some(ref mut d) = demux {
+            d.push_bytes(&buf[..n], &mut pkts);
+        } else {
+            sniff_buf.extend_from_slice(&buf[..n]);
+            if let Some(kind) = sniff_container_format(&sniff_buf) {
+                let mut d = ActiveDemuxer::from_container(kind);
+                d.push_bytes(&sniff_buf, &mut pkts);
+                sniff_buf.clear();
+                sniff_buf.shrink_to_fit();
+                demux = Some(d);
+            } else {
+                continue;
             }
         }
+
+        if !dispatch_demux_packets(&mut pkts, &vid_q, &aud_q, &sess_stop, &sh) {
+            break;
+        }
     }
-    vid_q.close();
-    aud_q.close();
 }
 
 // ================================================================================================
@@ -807,7 +1064,7 @@ struct VideoBlitter {
 }
 
 impl VideoBlitter {
-    unsafe fn new(gpu: &SharedGpu, hwnd: HWND) -> Result<Self, String> {
+    unsafe fn new(gpu: &SharedGpu, hwnd: HWND) -> Result<Self, GpuError> {
         let mut r = RECT::default();
         let _ = GetClientRect(hwnd, &mut r);
         let w = (r.right - r.left).max(16) as u32;
@@ -833,14 +1090,14 @@ impl VideoBlitter {
         let swapchain = gpu
             .dxgi_factory
             .CreateSwapChainForHwnd(&gpu.device, hwnd, &desc, None, None)
-            .map_err(|e| format!("CreateSwapChainForHwnd: {e}"))?;
+            .map_err(|e| map_gpu_err(gpu, "CreateSwapChainForHwnd", e))?;
 
         // Immediately paint dark Moltorino backdrop (#080707) so Qt HWND never flashes gray/white before frame 0!
         if let Ok(backbuf) = swapchain.GetBuffer::<ID3D11Texture2D>(0) {
             let mut rtv: Option<ID3D11RenderTargetView> = None;
             if gpu.device.CreateRenderTargetView(&backbuf, None, Some(&mut rtv)).is_ok() {
                 if let Some(rtv) = rtv {
-                    let _g = gpu.blt_lock.lock().ok();
+                    let _g = gpu.blt_lock.lock().unwrap_or_else(|e| e.into_inner());
                     let dark = [8.0f32 / 255.0, 7.0f32 / 255.0, 7.0f32 / 255.0, 1.0f32];
                     gpu.context.ClearRenderTargetView(&rtv, &dark);
                     let _ = swapchain.Present(0, DXGI_PRESENT(0));
@@ -879,7 +1136,7 @@ impl VideoBlitter {
         gpu: &SharedGpu,
         src_w: u32,
         src_h: u32,
-    ) -> Result<(), String> {
+    ) -> Result<(), GpuError> {
         let mut r = RECT::default();
         if GetClientRect(self.hwnd, &mut r).is_ok() {
             let cw = (r.right - r.left).max(0) as u32;
@@ -891,7 +1148,7 @@ impl VideoBlitter {
                 gpu.context.Flush();
                 self.swapchain
                     .ResizeBuffers(0, cw, ch, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
-                    .map_err(|e| format!("ResizeBuffers(refresh): {e}"))?;
+                    .map_err(|e| map_gpu_err(gpu, "ResizeBuffers(refresh)", e))?;
                 self.dst_w = cw;
                 self.dst_h = ch;
                 self.last_rects_key = (0, 0, 0, 0);
@@ -913,7 +1170,7 @@ impl VideoBlitter {
                     gpu.context.Flush();
                     self.swapchain
                         .ResizeBuffers(0, cw, ch, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
-                        .map_err(|e| format!("ResizeBuffers: {e}"))?;
+                        .map_err(|e| map_gpu_err(gpu, "ResizeBuffers", e))?;
                     self.dst_w = cw;
                     self.dst_h = ch;
                 }
@@ -950,11 +1207,11 @@ impl VideoBlitter {
             let vp_enum = gpu
                 .video_device
                 .CreateVideoProcessorEnumerator(&desc)
-                .map_err(|e| format!("CreateVideoProcessorEnumerator: {e}"))?;
+                .map_err(|e| map_gpu_err(gpu, "CreateVideoProcessorEnumerator", e))?;
             let vp = gpu
                 .video_device
                 .CreateVideoProcessor(&vp_enum, 0)
-                .map_err(|e| format!("CreateVideoProcessor: {e}"))?;
+                .map_err(|e| map_gpu_err(gpu, "CreateVideoProcessor", e))?;
 
             let bg = D3D11_VIDEO_COLOR {
                 Anonymous: D3D11_VIDEO_COLOR_0 {
@@ -984,7 +1241,7 @@ impl VideoBlitter {
                 let backbuf: ID3D11Texture2D = self
                     .swapchain
                     .GetBuffer(0)
-                    .map_err(|e| format!("SwapChain GetBuffer: {e}"))?;
+                    .map_err(|e| map_gpu_err(gpu, "SwapChain GetBuffer", e))?;
                 let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                     ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                     Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
@@ -994,7 +1251,7 @@ impl VideoBlitter {
                 let mut ov = None;
                 gpu.video_device
                     .CreateVideoProcessorOutputView(&backbuf, vp_enum, &ov_desc, Some(&mut ov))
-                    .map_err(|e| format!("CreateVideoProcessorOutputView: {e}"))?;
+                    .map_err(|e| map_gpu_err(gpu, "CreateVideoProcessorOutputView", e))?;
                 self.cached_ov = ov;
             }
         }
@@ -1009,7 +1266,7 @@ impl VideoBlitter {
         disp_w: u32,
         disp_h: u32,
         brightness_x100: u32,
-    ) -> Result<BlitOutcome, String> {
+    ) -> Result<BlitOutcome, GpuError> {
         // While occluded behind a fullscreen app / locked screen, skip GPU blits completely
         // and probe DXGI_PRESENT_TEST every 250ms; auto-refresh surface the instant we're visible.
         #[cfg(not(test))]
@@ -1024,14 +1281,14 @@ impl VideoBlitter {
             }
             if test.is_err() {
                 self.cached_ov = None;
-                return Err(format!("SwapChain Present(TEST): {:?}", test));
+                return Err(map_gpu_hr(gpu, "SwapChain Present(TEST)", test));
             }
             self.occluded_since = None;
             self.needs_surface_refresh = true;
         }
 
         // Serialize shared ID3D11VideoContext state + Blt across concurrent multi-stream tiles
-        let _gpu_guard = gpu.blt_lock.lock().ok();
+        let _gpu_guard = gpu.blt_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let mut tex_desc = Default::default();
         tex.GetDesc(&mut tex_desc);
@@ -1120,7 +1377,7 @@ impl VideoBlitter {
         let mut iv = None;
         gpu.video_device
             .CreateVideoProcessorInputView(tex, vp_enum, &iv_desc, Some(&mut iv))
-            .map_err(|e| format!("CreateVideoProcessorInputView: {e}"))?;
+            .map_err(|e| map_gpu_err(gpu, "CreateVideoProcessorInputView", e))?;
 
         let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
@@ -1133,7 +1390,7 @@ impl VideoBlitter {
         drop(_gpu_guard);
         if let Err(e) = blt_res {
             self.cached_ov = None;
-            return Err(format!("VideoProcessorBlt: {e}"));
+            return Err(map_gpu_err(gpu, "VideoProcessorBlt", e));
         }
 
         let pres = self.swapchain.Present(0, DXGI_PRESENT(0));
@@ -1144,7 +1401,7 @@ impl VideoBlitter {
         }
         if pres.is_err() {
             self.cached_ov = None;
-            return Err(format!("SwapChain Present: {:?}", pres));
+            return Err(map_gpu_hr(gpu, "SwapChain Present", pres));
         }
         Ok(BlitOutcome::Presented)
     }
@@ -1236,12 +1493,12 @@ impl Nv12GpuUploader {
         src_ptr: *const u8,
         src_stride: usize,
         src_len: usize,
-    ) -> Result<&'a ID3D11Texture2D, String> {
+    ) -> Result<&'a ID3D11Texture2D, GpuError> {
         let w = (surf_w.max(2)) & !1;
         let h = (surf_h.max(2)) & !1;
         let need_bytes = src_stride.saturating_mul(h as usize + (h as usize) / 2);
         if src_ptr.is_null() || src_stride < w as usize || src_len < need_bytes {
-            return Err("NV12 CPU buffer too small".into());
+            return Err(GpuError::Other("NV12 CPU buffer too small".into()));
         }
 
         let need_recreate = slot
@@ -1268,8 +1525,9 @@ impl Nv12GpuUploader {
             let mut gpu_tex = None;
             gpu.device
                 .CreateTexture2D(&base, None, Some(&mut gpu_tex))
-                .map_err(|e| format!("CreateTexture2D(NV12 default): {e}"))?;
-            let gpu_tex = gpu_tex.ok_or("NV12 default tex null")?;
+                .map_err(|e| map_gpu_err(gpu, "CreateTexture2D(NV12 default)", e))?;
+            let gpu_tex = gpu_tex
+                .ok_or_else(|| GpuError::Other("NV12 default tex null".into()))?;
 
             let stg_desc = D3D11_TEXTURE2D_DESC {
                 Usage: D3D11_USAGE_STAGING,
@@ -1279,8 +1537,9 @@ impl Nv12GpuUploader {
             let mut staging = None;
             gpu.device
                 .CreateTexture2D(&stg_desc, None, Some(&mut staging))
-                .map_err(|e| format!("CreateTexture2D(NV12 staging): {e}"))?;
-            let staging = staging.ok_or("NV12 staging tex null")?;
+                .map_err(|e| map_gpu_err(gpu, "CreateTexture2D(NV12 staging)", e))?;
+            let staging = staging
+                .ok_or_else(|| GpuError::Other("NV12 staging tex null".into()))?;
 
             *slot = Some(Self {
                 staging,
@@ -1290,12 +1549,14 @@ impl Nv12GpuUploader {
             });
         }
 
-        let up = slot.as_ref().unwrap();
-        let _g = gpu.blt_lock.lock().map_err(|_| "gpu lock poisoned")?;
+        let Some(up) = slot.as_ref() else {
+            return Err(GpuError::Other("NV12 uploader uninitialized".into()));
+        };
+        let _g = gpu.blt_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         gpu.context
             .Map(&up.staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
-            .map_err(|e| format!("Map(NV12 staging): {e}"))?;
+            .map_err(|e| map_gpu_err(gpu, "Map(NV12 staging)", e))?;
 
         let dst_stride = mapped.RowPitch as usize;
         let dst_ptr = mapped.pData as *mut u8;
@@ -1525,7 +1786,7 @@ unsafe fn create_configured_h264_mft(
 unsafe fn destroy_blitter(blitter: &mut Option<VideoBlitter>, gpu: Option<&SharedGpu>) {
     if let Some(mut old) = blitter.take() {
         if let Some(g) = gpu {
-            let _g = g.blt_lock.lock().ok();
+            let _g = g.blt_lock.lock().unwrap_or_else(|e| e.into_inner());
             old.cached_ov = None;
             old.vp = None;
             old.vp_enum = None;
@@ -1562,24 +1823,40 @@ fn run_video_thread(
     sess_stop: Arc<AtomicBool>,
     sh: Arc<NativeShared>,
 ) {
+    // Always close vid_q on exit (including early MF/COM/MFT errors) so run_demux_thread never deadlocks.
+    let _vid_close_guard = QueueCloseGuard(vid_q.clone());
+
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         if ensure_mf_started().is_err() {
             return;
         }
-        let gpu: Option<&'static SharedGpu> = shared_gpu().ok();
+        let mut gpu: Option<Arc<SharedGpu>> = shared_gpu().ok();
         let allow_hw = sh.hwdec.load(Ordering::Relaxed);
 
         let Ok((mut mft, mut using_hw, mut surf_w, mut surf_h, mut disp_w, mut disp_h, mut provides_samples)) =
-            create_configured_h264_mft(gpu, allow_hw, &sh)
+            create_configured_h264_mft(gpu.as_deref(), allow_hw, &sh)
         else {
             return;
         };
 
         let initial_hwnd = HWND(hwnd_raw as *mut _);
-        let mut blitter: Option<VideoBlitter> = if let Some(g) = gpu {
+        let mut blitter: Option<VideoBlitter> = if let Some(ref g) = gpu {
             if is_hwnd_renderable(initial_hwnd) {
-                VideoBlitter::new(g, initial_hwnd).ok()
+                match VideoBlitter::new(g, initial_hwnd) {
+                    Ok(b) => Some(b),
+                    Err(err) => {
+                        if err.is_device_removed() {
+                            if let Some(old_gpu) = gpu.take() {
+                                invalidate_shared_gpu(&old_gpu, true);
+                            }
+                            gpu = shared_gpu().ok();
+                            gpu.as_deref().and_then(|ng| VideoBlitter::new(ng, initial_hwnd).ok())
+                        } else {
+                            None
+                        }
+                    }
+                }
             } else {
                 None
             }
@@ -1635,17 +1912,23 @@ fn run_video_thread(
             let _ = sample.SetSampleTime(pkt.pts_us * 10);
             let _ = pkt.dts_us;
 
+            let mut gpu_device_lost = false;
             let in_res = mft.ProcessInput(0, &sample, 0);
             let mut fatal_hw_err = false;
             if let Err(ref e) = in_res {
-                if e.code() == MF_E_NOTACCEPTING {
+                if is_device_removed_hr(e.code())
+                    || gpu.as_deref().map(|g| is_gpu_device_removed(g)).unwrap_or(false)
+                {
+                    gpu_device_lost = true;
+                } else if e.code() == MF_E_NOTACCEPTING {
                     let out_err = drain_video_outputs(
-                        gpu,
+                        gpu.as_deref(),
                         &mft,
                         &mut blitter,
                         &mut nv12_uploader,
                         &mut gdi_blitter,
                         &mut last_blitter_fail,
+                        &mut gpu_device_lost,
                         &mut was_hidden,
                         &pace_timer,
                         &mut surf_w,
@@ -1660,9 +1943,15 @@ fn run_video_thread(
                     );
                     if out_err {
                         fatal_hw_err = true;
-                    } else if let Err(e2) = mft.ProcessInput(0, &sample, 0) {
-                        if e2.code() != MF_E_NOTACCEPTING {
-                            fatal_hw_err = true;
+                    } else if !gpu_device_lost {
+                        if let Err(e2) = mft.ProcessInput(0, &sample, 0) {
+                            if is_device_removed_hr(e2.code())
+                                || gpu.as_deref().map(|g| is_gpu_device_removed(g)).unwrap_or(false)
+                            {
+                                gpu_device_lost = true;
+                            } else if e2.code() != MF_E_NOTACCEPTING {
+                                fatal_hw_err = true;
+                            }
                         }
                     }
                 } else {
@@ -1670,26 +1959,64 @@ fn run_video_thread(
                 }
             }
 
-            if drain_video_outputs(
-                gpu,
-                &mft,
-                &mut blitter,
-                &mut nv12_uploader,
-                &mut gdi_blitter,
-                &mut last_blitter_fail,
-                &mut was_hidden,
-                &pace_timer,
-                &mut surf_w,
-                &mut surf_h,
-                &mut disp_w,
-                &mut disp_h,
-                &mut provides_samples,
-                &mut fallback_wall_start,
-                &mut frame_ts_window,
-                &sess_stop,
-                &sh,
-            ) {
+            if !gpu_device_lost
+                && drain_video_outputs(
+                    gpu.as_deref(),
+                    &mft,
+                    &mut blitter,
+                    &mut nv12_uploader,
+                    &mut gdi_blitter,
+                    &mut last_blitter_fail,
+                    &mut gpu_device_lost,
+                    &mut was_hidden,
+                    &pace_timer,
+                    &mut surf_w,
+                    &mut surf_h,
+                    &mut disp_w,
+                    &mut disp_h,
+                    &mut provides_samples,
+                    &mut fallback_wall_start,
+                    &mut frame_ts_window,
+                    &sess_stop,
+                    &sh,
+                )
+            {
                 fatal_hw_err = true;
+            }
+
+            // Full GPU TDR recovery: invalidate dead SharedGpu, drop GPU blitter/uploader/MFT,
+            // recreate SharedGpu + MFT (or degrade cleanly to CPU H.264 + GDI if GPU stays down).
+            if gpu_device_lost {
+                let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                if using_hw {
+                    let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                }
+                nv12_uploader = None;
+                destroy_blitter(&mut blitter, gpu.as_deref());
+                if let Some(old_gpu) = gpu.take() {
+                    invalidate_shared_gpu(&old_gpu, true);
+                }
+                gpu = shared_gpu().ok().or_else(|| {
+                    std::thread::sleep(Duration::from_millis(120));
+                    shared_gpu().ok()
+                });
+                let want_hw = sh.hwdec.load(Ordering::Relaxed);
+                match create_configured_h264_mft(gpu.as_deref(), want_hw, &sh) {
+                    Ok((new_mft, new_hw, sw, sh_h, dw, dh, ps)) => {
+                        mft = new_mft;
+                        using_hw = new_hw;
+                        surf_w = sw;
+                        surf_h = sh_h;
+                        disp_w = dw;
+                        disp_h = dh;
+                        provides_samples = ps;
+                        got_sps = false;
+                        hw_consec_errors = 0;
+                        last_blitter_fail = None;
+                    }
+                    Err(_) => break,
+                }
+                continue;
             }
 
             // Seamless runtime fallback: if D3D11VA hardware decoder errors repeatedly, switch to CPU MFT.
@@ -1700,7 +2027,7 @@ fn run_video_thread(
                         let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
                         let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
                         if let Ok((sw_mft, _, sw, sh_h, dw, dh, ps)) =
-                            create_configured_h264_mft(gpu, false, &sh)
+                            create_configured_h264_mft(gpu.as_deref(), false, &sh)
                         {
                             mft = sw_mft;
                             using_hw = false;
@@ -1725,7 +2052,7 @@ fn run_video_thread(
         }
         drop(nv12_uploader);
         drop(gdi_blitter);
-        destroy_blitter(&mut blitter, gpu);
+        destroy_blitter(&mut blitter, gpu.as_deref());
         drop(mft);
     }
 }
@@ -1740,6 +2067,7 @@ unsafe fn present_gpu_texture(
     disp_h: u32,
     blitter: &mut Option<VideoBlitter>,
     last_blitter_fail: &mut Option<Instant>,
+    gpu_device_lost: &mut bool,
     sh: &NativeShared,
 ) -> Option<BlitOutcome> {
     let need_rebind = blitter.as_ref().map(|b| b.hwnd != wanted).unwrap_or(true);
@@ -1754,7 +2082,11 @@ unsafe fn present_gpu_texture(
                     *blitter = Some(b);
                     *last_blitter_fail = None;
                 }
-                Err(_) => {
+                Err(err) => {
+                    if err.is_device_removed() {
+                        *gpu_device_lost = true;
+                        return None;
+                    }
                     *last_blitter_fail = Some(Instant::now());
                 }
             }
@@ -1767,9 +2099,13 @@ unsafe fn present_gpu_texture(
                 *last_blitter_fail = None;
                 Some(outcome)
             }
-            Err(_) => {
+            Err(err) => {
                 destroy_blitter(blitter, Some(gpu));
-                *last_blitter_fail = Some(Instant::now());
+                if err.is_device_removed() {
+                    *gpu_device_lost = true;
+                } else {
+                    *last_blitter_fail = Some(Instant::now());
+                }
                 None
             }
         }
@@ -1787,6 +2123,7 @@ unsafe fn drain_video_outputs(
     nv12_uploader: &mut Option<Nv12GpuUploader>,
     gdi_blitter: &mut Option<GdiBlitter>,
     last_blitter_fail: &mut Option<Instant>,
+    gpu_device_lost: &mut bool,
     was_hidden: &mut bool,
     pace_timer: &HighResTimer,
     surf_w: &mut u32,
@@ -1800,7 +2137,7 @@ unsafe fn drain_video_outputs(
     sh: &NativeShared,
 ) -> bool {
     loop {
-        if should_stop(sess_stop, sh) {
+        if should_stop(sess_stop, sh) || *gpu_device_lost {
             return false;
         }
         let alloc_sample = if !*provides_samples {
@@ -1837,6 +2174,10 @@ unsafe fn drain_video_outputs(
             Ok(()) => {
                 if let Some(out_sample) = sample_opt {
                     let pts_us = out_sample.GetSampleTime().unwrap_or(0) / 10;
+                    if sh.read_audio_clock_us().is_none() {
+                        sh.media_pts_ms
+                            .store(pts_us.max(0) / 1000, Ordering::Relaxed);
+                    }
 
                     // Pace video frame strictly to the WASAPI hardware audio clock!
                     let drop_late =
@@ -1874,6 +2215,7 @@ unsafe fn drain_video_outputs(
                                                 *disp_h,
                                                 blitter,
                                                 last_blitter_fail,
+                                                gpu_device_lost,
                                                 sh,
                                             ) == Some(BlitOutcome::Presented)
                                             {
@@ -1897,7 +2239,7 @@ unsafe fn drain_video_outputs(
                                                     stride * (*surf_h as usize * 3 / 2)
                                                 });
                                             if let Some(g) = gpu {
-                                                if let Ok(tex) = Nv12GpuUploader::upload(
+                                                match Nv12GpuUploader::upload(
                                                     nv12_uploader,
                                                     g,
                                                     *surf_w,
@@ -1906,39 +2248,46 @@ unsafe fn drain_video_outputs(
                                                     stride,
                                                     cur_len,
                                                 ) {
-                                                    match present_gpu_texture(
-                                                        g,
-                                                        wanted,
-                                                        tex,
-                                                        0,
-                                                        *disp_w,
-                                                        *disp_h,
-                                                        blitter,
-                                                        last_blitter_fail,
-                                                        sh,
-                                                    ) {
-                                                        Some(BlitOutcome::Presented) => {
-                                                            presented = true;
-                                                        }
-                                                        Some(BlitOutcome::SkippedOccluded) => {
-                                                            presented = false;
-                                                        }
-                                                        None => {
-                                                            let gb = gdi_blitter
-                                                                .get_or_insert_with(GdiBlitter::new);
-                                                            presented = gb.present_nv12(
-                                                                wanted, scan0, stride, cur_len,
-                                                                *surf_h, *disp_w, *disp_h, br,
-                                                            );
+                                                    Ok(tex) => {
+                                                        match present_gpu_texture(
+                                                            g,
+                                                            wanted,
+                                                            tex,
+                                                            0,
+                                                            *disp_w,
+                                                            *disp_h,
+                                                            blitter,
+                                                            last_blitter_fail,
+                                                            gpu_device_lost,
+                                                            sh,
+                                                        ) {
+                                                            Some(BlitOutcome::Presented) => {
+                                                                presented = true;
+                                                            }
+                                                            Some(BlitOutcome::SkippedOccluded) => {
+                                                                presented = false;
+                                                            }
+                                                            None => {
+                                                                let gb = gdi_blitter
+                                                                    .get_or_insert_with(GdiBlitter::new);
+                                                                presented = gb.present_nv12(
+                                                                    wanted, scan0, stride, cur_len,
+                                                                    *surf_h, *disp_w, *disp_h, br,
+                                                                );
+                                                            }
                                                         }
                                                     }
-                                                } else {
-                                                    let gb = gdi_blitter
-                                                        .get_or_insert_with(GdiBlitter::new);
-                                                    presented = gb.present_nv12(
-                                                        wanted, scan0, stride, cur_len, *surf_h,
-                                                        *disp_w, *disp_h, br,
-                                                    );
+                                                    Err(err) => {
+                                                        if err.is_device_removed() {
+                                                            *gpu_device_lost = true;
+                                                        }
+                                                        let gb = gdi_blitter
+                                                            .get_or_insert_with(GdiBlitter::new);
+                                                        presented = gb.present_nv12(
+                                                            wanted, scan0, stride, cur_len, *surf_h,
+                                                            *disp_w, *disp_h, br,
+                                                        );
+                                                    }
                                                 }
                                             } else {
                                                 let gb = gdi_blitter
@@ -1957,7 +2306,7 @@ unsafe fn drain_video_outputs(
                                             let stride = (*surf_w).max(*disp_w) as usize;
                                             let len = cur_len as usize;
                                             if let Some(g) = gpu {
-                                                if let Ok(tex) = Nv12GpuUploader::upload(
+                                                match Nv12GpuUploader::upload(
                                                     nv12_uploader,
                                                     g,
                                                     *surf_w,
@@ -1966,39 +2315,46 @@ unsafe fn drain_video_outputs(
                                                     stride,
                                                     len,
                                                 ) {
-                                                    match present_gpu_texture(
-                                                        g,
-                                                        wanted,
-                                                        tex,
-                                                        0,
-                                                        *disp_w,
-                                                        *disp_h,
-                                                        blitter,
-                                                        last_blitter_fail,
-                                                        sh,
-                                                    ) {
-                                                        Some(BlitOutcome::Presented) => {
-                                                            presented = true;
-                                                        }
-                                                        Some(BlitOutcome::SkippedOccluded) => {
-                                                            presented = false;
-                                                        }
-                                                        None => {
-                                                            let gb = gdi_blitter
-                                                                .get_or_insert_with(GdiBlitter::new);
-                                                            presented = gb.present_nv12(
-                                                                wanted, ptr, stride, len, *surf_h,
-                                                                *disp_w, *disp_h, br,
-                                                            );
+                                                    Ok(tex) => {
+                                                        match present_gpu_texture(
+                                                            g,
+                                                            wanted,
+                                                            tex,
+                                                            0,
+                                                            *disp_w,
+                                                            *disp_h,
+                                                            blitter,
+                                                            last_blitter_fail,
+                                                            gpu_device_lost,
+                                                            sh,
+                                                        ) {
+                                                            Some(BlitOutcome::Presented) => {
+                                                                presented = true;
+                                                            }
+                                                            Some(BlitOutcome::SkippedOccluded) => {
+                                                                presented = false;
+                                                            }
+                                                            None => {
+                                                                let gb = gdi_blitter
+                                                                    .get_or_insert_with(GdiBlitter::new);
+                                                                presented = gb.present_nv12(
+                                                                    wanted, ptr, stride, len, *surf_h,
+                                                                    *disp_w, *disp_h, br,
+                                                                );
+                                                            }
                                                         }
                                                     }
-                                                } else {
-                                                    let gb = gdi_blitter
-                                                        .get_or_insert_with(GdiBlitter::new);
-                                                    presented = gb.present_nv12(
-                                                        wanted, ptr, stride, len, *surf_h, *disp_w,
-                                                        *disp_h, br,
-                                                    );
+                                                    Err(err) => {
+                                                        if err.is_device_removed() {
+                                                            *gpu_device_lost = true;
+                                                        }
+                                                        let gb = gdi_blitter
+                                                            .get_or_insert_with(GdiBlitter::new);
+                                                        presented = gb.present_nv12(
+                                                            wanted, ptr, stride, len, *surf_h, *disp_w,
+                                                            *disp_h, br,
+                                                        );
+                                                    }
                                                 }
                                             } else {
                                                 let gb = gdi_blitter
@@ -2031,7 +2387,14 @@ unsafe fn drain_video_outputs(
                 }
             }
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return false,
-            Err(_) => return true,
+            Err(e) => {
+                if is_device_removed_hr(e.code())
+                    || gpu.map(|g| is_gpu_device_removed(g)).unwrap_or(false)
+                {
+                    *gpu_device_lost = true;
+                }
+                return true;
+            }
         }
     }
 }
@@ -2427,6 +2790,9 @@ fn run_audio_thread(
     sess_stop: Arc<AtomicBool>,
     sh: Arc<NativeShared>,
 ) {
+    // Always close aud_q on exit (including early COM/MFT init errors) so run_demux_thread never deadlocks.
+    let _aud_close_guard = QueueCloseGuard(aud_q.clone());
+
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let Ok(mft): Result<IMFTransform, _> =
@@ -2783,6 +3149,159 @@ mod tests {
         };
         let later = base + Duration::from_millis(10);
         assert_eq!(a.current_pts_us(later), 1_010_400);
+    }
+
+    #[test]
+    fn queue_close_guard_and_demux_do_not_deadlock_on_early_consumer_exit() {
+        let vid_q = BoundedQueue::<VideoEsPkt>::new(1);
+        let aud_q = BoundedQueue::<AudioEsPkt>::new(4);
+        let sess_stop = Arc::new(AtomicBool::new(false));
+        let sh = NativeShared::new(0, 0.0, true, false);
+
+        // Dropping QueueCloseGuard closes the queue immediately
+        {
+            let _guard = QueueCloseGuard(vid_q.clone());
+            assert!(!vid_q.is_closed());
+        }
+        assert!(vid_q.is_closed());
+
+        // Dispatching mixed video + audio packets when video queue is already closed must NOT block
+        // and must continue delivering audio packets to the live audio queue.
+        let mut pkts = vec![
+            DemuxPacket::Video {
+                codec: VideoCodec::H264,
+                pts_us: 100_000,
+                dts_us: 100_000,
+                data: vec![0, 0, 0, 1, 0x67],
+            },
+            DemuxPacket::Video {
+                codec: VideoCodec::H264,
+                pts_us: 133_333,
+                dts_us: 133_333,
+                data: vec![0, 0, 0, 1, 0x65],
+            },
+            DemuxPacket::Audio {
+                pts_us: 100_000,
+                sample_rate: 48_000,
+                channels: 2,
+                data: vec![0xFF, 0xF1, 0x50, 0x80],
+            },
+        ];
+        assert!(dispatch_demux_packets(&mut pkts, &vid_q, &aud_q, &sess_stop, &sh));
+        assert!(aud_q.try_pop().is_some());
+
+        // Once both queues are closed, dispatch_demux_packets returns false immediately (clean exit)
+        aud_q.close();
+        let mut more = vec![DemuxPacket::Audio {
+            pts_us: 121_333,
+            sample_rate: 48_000,
+            channels: 2,
+            data: vec![0xFF, 0xF1],
+        }];
+        assert!(!dispatch_demux_packets(&mut more, &vid_q, &aud_q, &sess_stop, &sh));
+
+        // Blocking push on a full queue unblocks cleanly when consumer drops QueueCloseGuard
+        let q2 = BoundedQueue::<u32>::new(1);
+        assert!(q2.push(1, &sess_stop, &sh));
+        let q2_prod = q2.clone();
+        let stop_c = sess_stop.clone();
+        let sh_c = sh.clone();
+        let t0 = Instant::now();
+        let prod = std::thread::spawn(move || {
+            assert!(!q2_prod.push(2, &stop_c, &sh_c));
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        drop(QueueCloseGuard(q2.clone()));
+        prod.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn total_cache_duration_reflects_pipe_and_queues_for_live_catchup() {
+        let sess_stop = Arc::new(AtomicBool::new(false));
+        let sh = NativeShared::new(0, 0.0, true, false);
+        let vid_q = BoundedQueue::<VideoEsPkt>::new(8);
+        let aud_q = BoundedQueue::<AudioEsPkt>::new(8);
+
+        // Simulate out-of-order video PTS (B-frames) spanning 800ms
+        assert!(vid_q.push(
+            VideoEsPkt { pts_us: 1_200_000, dts_us: 1_000_000, data: vec![] },
+            &sess_stop,
+            &sh
+        ));
+        assert!(vid_q.push(
+            VideoEsPkt { pts_us: 1_000_000, dts_us: 1_033_333, data: vec![] },
+            &sess_stop,
+            &sh
+        ));
+        assert!(vid_q.push(
+            VideoEsPkt { pts_us: 1_800_000, dts_us: 1_500_000, data: vec![] },
+            &sess_stop,
+            &sh
+        ));
+        assert_eq!(vid_q.pts_span_ms(|p| p.pts_us), 800);
+        assert_eq!(aud_q.pts_span_ms(|p| p.pts_us), 0);
+
+        // 1.5 MiB buffered in StreamPipe at 3 Mbps = ~4,194 ms + 800 ms queue + 120 ms WASAPI = ~5.11s (> 2.5s!)
+        let total_ms = compute_total_cache_ms(
+            120,
+            aud_q.pts_span_ms(|p| p.pts_us),
+            vid_q.pts_span_ms(|p| p.pts_us),
+            1_572_864,
+            3_000_000,
+        );
+        assert!(total_ms > 2_500, "expected >2500ms for live catchup, got {total_ms}ms");
+        assert!(total_ms >= 5_000 && total_ms <= 5_200, "unexpected total_ms={total_ms}");
+
+        // Verify StreamPipe buffered_bytes + bitrate_bps contribute to get_cache_duration()
+        let pipe = StreamPipe::new();
+        pipe.set_estimated_bitrate_bps(2_000_000);
+        let chunk = vec![0u8; 750_000]; // 750 KB at 2 Mbps = 3.0s
+        assert!(pipe.push(&chunk));
+        let cache_ms = compute_total_cache_ms(
+            100,
+            0,
+            0,
+            pipe.buffered_bytes(),
+            pipe.estimated_bitrate_bps(),
+        );
+        assert!(cache_ms >= 3_000, "expected >=3000ms from StreamPipe, got {cache_ms}ms");
+    }
+
+    #[test]
+    fn container_sniffer_distinguishes_mpeg_ts_and_fmp4() {
+        assert_eq!(sniff_container_format(&[]), None);
+        assert_eq!(sniff_container_format(&[0x47]), Some(StreamContainer::MpegTs));
+        assert_eq!(sniff_container_format(&[0x47, 0x40, 0x00, 0x10]), Some(StreamContainer::MpegTs));
+        // Partial ISOBMFF header (< 8 bytes, non-0x47) waits for more bytes
+        assert_eq!(sniff_container_format(&[0x00, 0x00, 0x00, 0x18]), None);
+        for box_type in [b"ftyp", b"styp", b"moov", b"sidx", b"moof"] {
+            let mut hdr = vec![0x00, 0x00, 0x00, 0x18];
+            hdr.extend_from_slice(box_type);
+            assert_eq!(
+                sniff_container_format(&hdr),
+                Some(StreamContainer::Fmp4),
+                "box {box_type:?} should sniff as Fmp4"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_queue_recovers_from_poisoned_mutex_without_panicking() {
+        let q = BoundedQueue::<u32>::new(4);
+        let q_poison = q.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = q_poison.inner.lock().unwrap();
+            panic!("intentional poison test");
+        })
+        .join();
+        assert!(q.inner.is_poisoned());
+        let sess_stop = AtomicBool::new(false);
+        let sh = NativeShared::new(0, 0.0, true, false);
+        assert!(q.push(42, &sess_stop, &sh));
+        assert_eq!(q.try_pop(), Some(42));
+        q.close();
+        assert!(q.is_closed());
     }
 
     #[test]

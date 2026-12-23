@@ -5,16 +5,16 @@
 use super::fmp4_demux::Fmp4Demuxer;
 use super::ts_demux::{DemuxPacket, TsDemuxer, VideoCodec};
 use super::twitch::StreamPipe;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{
     AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, GUID, HRESULT};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT, RPC_E_CHANGED_MODE};
 #[cfg(not(test))]
 use windows::Win32::Foundation::DXGI_STATUS_OCCLUDED;
 use windows::Win32::Graphics::Direct3D::{
@@ -24,17 +24,17 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView,
-    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
-    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_FILTER_BRIGHTNESS, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE,
+    D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0,
+    D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FILTER_BRIGHTNESS,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_UNKNOWN,
@@ -57,27 +57,30 @@ use windows::Win32::Media::Audio::{
     WAVEFORMATEX,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
-    IMFTransform, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFStartup, MFAudioFormat_AAC, MFAudioFormat_Float, MFMediaType_Audio,
-    MFMediaType_Video, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    IMF2DBuffer, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
+    IMFSample, IMFTransform, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFStartup, MFTEnumEx, MFAudioFormat_AAC, MFAudioFormat_Float,
+    MFMediaType_Audio, MFMediaType_Video, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_DECODER,
+    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFSTARTUP_NOSOCKET, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFSTARTUP_NOSOCKET,
+    MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
     MF_MT_USER_DATA, MF_VERSION,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow};
 #[cfg(not(test))]
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, IsIconic, IsWindowVisible, GA_ROOT};
 
@@ -151,25 +154,76 @@ struct SharedGpu {
 unsafe impl Send for SharedGpu {}
 unsafe impl Sync for SharedGpu {}
 
-static MF_READY: OnceLock<Result<(), String>> = OnceLock::new();
+/// RAII COM MTA guard for engine-owned worker threads. Calls `CoUninitialize()` on drop ONLY
+/// when `CoInitializeEx` succeeded (`S_OK`/`S_FALSE`), and gracefully tolerates `RPC_E_CHANGED_MODE`.
+struct ComMtaGuard {
+    needs_uninit: bool,
+}
+
+impl ComMtaGuard {
+    fn enter() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self { needs_uninit: true })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                needs_uninit: false,
+            })
+        } else {
+            Err(format!("CoInitializeEx(MTA) failed: {hr:?}"))
+        }
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.needs_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Runs a COM/MF/D3D11 initialization closure on a dedicated short-lived MTA thread so
+/// calling `molto_engine_init` / `ensure_native_ready` from Qt's STA GUI thread never calls
+/// `CoInitializeEx(COINIT_MULTITHREADED)` on the GUI thread.
+fn run_on_mta_thread<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let handle = std::thread::Builder::new()
+        .name("molto-mta-init".to_string())
+        .spawn(move || {
+            let _com = ComMtaGuard::enter()?;
+            f()
+        })
+        .map_err(|e| format!("spawn molto-mta-init: {e}"))?;
+    handle
+        .join()
+        .map_err(|_| "molto-mta-init thread panicked".to_string())?
+}
+
+static MF_READY: Mutex<bool> = Mutex::new(false);
 static SHARED_GPU: RwLock<Option<Arc<SharedGpu>>> = RwLock::new(None);
 static GPU_INIT_LOCK: Mutex<()> = Mutex::new(());
 static ACTIVE_NATIVE_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
 fn ensure_mf_started() -> Result<(), String> {
-    let res = MF_READY.get_or_init(|| unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup: {e}"))
-    });
-    match res {
-        Ok(()) => Ok(()),
-        Err(e) => Err(e.clone()),
+    let mut ready = MF_READY.lock().unwrap_or_else(|e| e.into_inner());
+    if *ready {
+        return Ok(());
     }
+    run_on_mta_thread(|| unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup: {e}"))
+    })?;
+    *ready = true;
+    Ok(())
 }
 
 fn create_shared_gpu() -> Result<Arc<SharedGpu>, String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    run_on_mta_thread(|| unsafe {
         let feature_levels = [
             D3D_FEATURE_LEVEL_11_1,
             D3D_FEATURE_LEVEL_11_0,
@@ -231,7 +285,7 @@ fn create_shared_gpu() -> Result<Arc<SharedGpu>, String> {
             dxgi_manager,
             blt_lock: Mutex::new(()),
         }))
-    }
+    })
 }
 
 fn shared_gpu() -> Result<Arc<SharedGpu>, String> {
@@ -526,6 +580,7 @@ struct NativeShared {
     speed_x1000: AtomicU32,     // 500..=2000 (1000 = 1.0x)
     brightness_x100: AtomicU32, // 20..=200 (100 = 1.0 normal)
     target_hwnd: AtomicIsize,   // Updated live if Qt recreates child HWND during splitter/dock relayout
+    hwnd_gen: AtomicU64,        // Monotonic generation bumped on every set_hwnd (including 0 detach)
 
     // Telemetry
     width: AtomicU32,
@@ -536,6 +591,7 @@ struct NativeShared {
     cache_ms: AtomicU32,
     media_pts_ms: AtomicI64,
     audio_anchor: Mutex<Option<AudioClockAnchor>>,
+    decoder_status: Mutex<Option<String>>,
 }
 
 impl NativeShared {
@@ -549,6 +605,7 @@ impl NativeShared {
             speed_x1000: AtomicU32::new(1000),
             brightness_x100: AtomicU32::new(100),
             target_hwnd: AtomicIsize::new(hwnd),
+            hwnd_gen: AtomicU64::new(1),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
             fps_x100: AtomicU32::new(0),
@@ -557,7 +614,35 @@ impl NativeShared {
             cache_ms: AtomicU32::new(0),
             media_pts_ms: AtomicI64::new(0),
             audio_anchor: Mutex::new(None),
+            decoder_status: Mutex::new(None),
         })
+    }
+
+    fn set_decoder_status(&self, msg: Option<&str>) {
+        let mut g = self
+            .decoder_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = msg.map(|s| s.to_string());
+    }
+
+    fn get_decoder_status(&self) -> Option<String> {
+        self.decoder_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn load_hwnd_with_gen(&self) -> (HWND, u64) {
+        let g1 = self.hwnd_gen.load(Ordering::Acquire);
+        let h = self.target_hwnd.load(Ordering::Acquire);
+        let g2 = self.hwnd_gen.load(Ordering::Acquire);
+        if g1 == g2 {
+            (HWND(h as *mut _), g1)
+        } else {
+            let h2 = self.target_hwnd.load(Ordering::Acquire);
+            (HWND(h2 as *mut _), g2)
+        }
     }
 
     fn set_audio_clock(&self, pts_us: i64, speed: f64) {
@@ -608,6 +693,7 @@ struct SessionHandles {
 impl SessionHandles {
     fn stop_and_join(mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.pipe.close();
         self.vid_q.close();
         self.aud_q.close();
         for h in self.threads.drain(..) {
@@ -634,9 +720,10 @@ impl NativePlayer {
     }
 
     pub fn set_hwnd(&mut self, hwnd: isize) {
-        if hwnd != 0 && hwnd != self.hwnd {
+        if hwnd != self.hwnd || hwnd == 0 {
             self.hwnd = hwnd;
             self.shared.target_hwnd.store(hwnd, Ordering::Release);
+            self.shared.hwnd_gen.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -648,10 +735,12 @@ impl NativePlayer {
         self.shared.width.store(0, Ordering::Relaxed);
         self.shared.height.store(0, Ordering::Relaxed);
         self.shared.fps_x100.store(0, Ordering::Relaxed);
+        self.shared.frames_presented.store(0, Ordering::Relaxed);
         self.shared.avsync_ms.store(0, Ordering::Relaxed);
         self.shared.cache_ms.store(0, Ordering::Relaxed);
         self.shared.media_pts_ms.store(0, Ordering::Relaxed);
         self.shared.clear_audio_clock();
+        self.shared.set_decoder_status(None);
 
         let sess_stop = Arc::new(AtomicBool::new(false));
         let vid_q = BoundedQueue::<VideoEsPkt>::new(32);
@@ -730,6 +819,9 @@ impl NativePlayer {
 
     pub fn set_paused(&self, paused: bool) {
         self.shared.paused.store(paused, Ordering::Relaxed);
+        if paused {
+            self.shared.avsync_ms.store(0, Ordering::Relaxed);
+        }
     }
 
     pub fn set_speed(&self, speed: f64) {
@@ -745,7 +837,11 @@ impl NativePlayer {
     }
 
     pub fn set_hwdec(&self, enabled: bool) {
-        self.shared.hwdec.store(enabled, Ordering::Relaxed);
+        self.shared.hwdec.store(enabled, Ordering::Release);
+    }
+
+    pub fn get_decoder_status(&self) -> Option<String> {
+        self.shared.get_decoder_status()
     }
 
     pub fn get_video_info(&self) -> (i64, i64, f64) {
@@ -800,6 +896,7 @@ impl Drop for NativePlayer {
 }
 
 struct VideoEsPkt {
+    codec: VideoCodec,
     pts_us: i64,
     dts_us: i64,
     data: Vec<u8>,
@@ -879,9 +976,10 @@ fn dispatch_demux_packets(
                 dts_us,
                 data,
             } => {
-                if codec == VideoCodec::H264 && !vid_q.is_closed() {
+                if !vid_q.is_closed() {
                     if !vid_q.push(
                         VideoEsPkt {
+                            codec,
                             pts_us,
                             dts_us,
                             data,
@@ -1052,6 +1150,7 @@ struct VideoBlitter {
     vp_enum: Option<ID3D11VideoProcessorEnumerator>,
     vp: Option<ID3D11VideoProcessor>,
     cached_ov: Option<ID3D11VideoProcessorOutputView>,
+    cached_ivs: HashMap<(usize, u32), ID3D11VideoProcessorInputView>,
     vp_src_w: u32,
     vp_src_h: u32,
     vp_dst_w: u32,
@@ -1065,8 +1164,13 @@ struct VideoBlitter {
 
 impl VideoBlitter {
     unsafe fn new(gpu: &SharedGpu, hwnd: HWND) -> Result<Self, GpuError> {
+        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+            return Err(GpuError::Other("Invalid HWND".to_string()));
+        }
         let mut r = RECT::default();
-        let _ = GetClientRect(hwnd, &mut r);
+        if GetClientRect(hwnd, &mut r).is_err() {
+            return Err(GpuError::Other("GetClientRect failed on HWND".to_string()));
+        }
         let w = (r.right - r.left).max(16) as u32;
         let h = (r.bottom - r.top).max(16) as u32;
 
@@ -1113,6 +1217,7 @@ impl VideoBlitter {
             vp_enum: None,
             vp: None,
             cached_ov: None,
+            cached_ivs: HashMap::with_capacity(24),
             vp_src_w: 0,
             vp_src_h: 0,
             vp_dst_w: 0,
@@ -1123,6 +1228,10 @@ impl VideoBlitter {
             occluded_since: None,
             needs_surface_refresh: false,
         })
+    }
+
+    fn clear_input_views(&mut self) {
+        self.cached_ivs.clear();
     }
 
     /// Marks the Flip-Model swapchain surface stale (after minimize/hide/occlusion)
@@ -1137,46 +1246,50 @@ impl VideoBlitter {
         src_w: u32,
         src_h: u32,
     ) -> Result<(), GpuError> {
+        if !IsWindow(self.hwnd).as_bool() {
+            return Err(GpuError::Other("HWND destroyed".to_string()));
+        }
         let mut r = RECT::default();
-        if GetClientRect(self.hwnd, &mut r).is_ok() {
-            let cw = (r.right - r.left).max(0) as u32;
-            let ch = (r.bottom - r.top).max(0) as u32;
-            if self.needs_surface_refresh && cw >= 16 && ch >= 16 {
-                self.needs_surface_refresh = false;
+        if GetClientRect(self.hwnd, &mut r).is_err() {
+            return Err(GpuError::Other("GetClientRect failed".to_string()));
+        }
+        let cw = (r.right - r.left).max(0) as u32;
+        let ch = (r.bottom - r.top).max(0) as u32;
+        if self.needs_surface_refresh && cw >= 16 && ch >= 16 {
+            self.needs_surface_refresh = false;
+            self.pending_resize = None;
+            self.cached_ov = None;
+            gpu.context.Flush();
+            self.swapchain
+                .ResizeBuffers(0, cw, ch, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
+                .map_err(|e| map_gpu_err(gpu, "ResizeBuffers(refresh)", e))?;
+            self.dst_w = cw;
+            self.dst_h = ch;
+            self.last_rects_key = (0, 0, 0, 0);
+            self.last_brightness = u32::MAX;
+        } else if cw >= 16 && ch >= 16 && (cw != self.dst_w || ch != self.dst_h) {
+            let now = Instant::now();
+            let ready = match self.pending_resize {
+                Some((pw, ph, since)) if pw == cw && ph == ch => {
+                    now.duration_since(since) >= Duration::from_millis(45)
+                }
+                _ => {
+                    self.pending_resize = Some((cw, ch, now));
+                    false
+                }
+            };
+            if ready {
                 self.pending_resize = None;
                 self.cached_ov = None;
                 gpu.context.Flush();
                 self.swapchain
                     .ResizeBuffers(0, cw, ch, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
-                    .map_err(|e| map_gpu_err(gpu, "ResizeBuffers(refresh)", e))?;
+                    .map_err(|e| map_gpu_err(gpu, "ResizeBuffers", e))?;
                 self.dst_w = cw;
                 self.dst_h = ch;
-                self.last_rects_key = (0, 0, 0, 0);
-                self.last_brightness = u32::MAX;
-            } else if cw >= 16 && ch >= 16 && (cw != self.dst_w || ch != self.dst_h) {
-                let now = Instant::now();
-                let ready = match self.pending_resize {
-                    Some((pw, ph, since)) if pw == cw && ph == ch => {
-                        now.duration_since(since) >= Duration::from_millis(45)
-                    }
-                    _ => {
-                        self.pending_resize = Some((cw, ch, now));
-                        false
-                    }
-                };
-                if ready {
-                    self.pending_resize = None;
-                    self.cached_ov = None;
-                    gpu.context.Flush();
-                    self.swapchain
-                        .ResizeBuffers(0, cw, ch, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
-                        .map_err(|e| map_gpu_err(gpu, "ResizeBuffers", e))?;
-                    self.dst_w = cw;
-                    self.dst_h = ch;
-                }
-            } else {
-                self.pending_resize = None;
             }
+        } else {
+            self.pending_resize = None;
         }
 
         if self.vp.is_none()
@@ -1186,6 +1299,7 @@ impl VideoBlitter {
             || self.dst_h > self.vp_dst_h
         {
             self.cached_ov = None;
+            self.cached_ivs.clear();
             let need_w = self.dst_w.max(src_w);
             let need_h = self.dst_h.max(src_h);
             let (cap_w, cap_h) = if need_w <= 1280 && need_h <= 720 {
@@ -1266,7 +1380,13 @@ impl VideoBlitter {
         disp_w: u32,
         disp_h: u32,
         brightness_x100: u32,
+        sh: &NativeShared,
+        expected_gen: u64,
     ) -> Result<BlitOutcome, GpuError> {
+        if sh.hwnd_gen.load(Ordering::Acquire) != expected_gen || !IsWindow(self.hwnd).as_bool() {
+            return Err(GpuError::Other("HWND changed or destroyed".to_string()));
+        }
+
         // While occluded behind a fullscreen app / locked screen, skip GPU blits completely
         // and probe DXGI_PRESENT_TEST every 250ms; auto-refresh surface the instant we're visible.
         #[cfg(not(test))]
@@ -1281,6 +1401,7 @@ impl VideoBlitter {
             }
             if test.is_err() {
                 self.cached_ov = None;
+                self.cached_ivs.clear();
                 return Err(map_gpu_hr(gpu, "SwapChain Present(TEST)", test));
             }
             self.occluded_since = None;
@@ -1308,10 +1429,10 @@ impl VideoBlitter {
             let dw = self.dst_w as f64;
             let dh = self.dst_h as f64;
             let sw = disp_w.max(1) as f64;
-            let sh = disp_h.max(1) as f64;
-            let scale = (dw / sw).min(dh / sh);
+            let sh_f = disp_h.max(1) as f64;
+            let scale = (dw / sw).min(dh / sh_f);
             let out_w = (sw * scale).round() as i32;
-            let out_h = (sh * scale).round() as i32;
+            let out_h = (sh_f * scale).round() as i32;
             let ox = ((self.dst_w as i32 - out_w) / 2).max(0);
             let oy = ((self.dst_h as i32 - out_h) / 2).max(0);
 
@@ -1364,24 +1485,38 @@ impl VideoBlitter {
             }
         }
 
-        let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: subresource,
+        // Cache ID3D11VideoProcessorInputView per (texture raw ptr, subresource index) so we avoid
+        // allocating a driver COM view object 60+ times/sec under the global gpu.blt_lock.
+        let iv_key = (tex.as_raw() as usize, subresource);
+        let iv = if let Some(cached) = self.cached_ivs.get(&iv_key) {
+            cached.clone()
+        } else {
+            if self.cached_ivs.len() >= 64 {
+                self.cached_ivs.clear();
+            }
+            let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: subresource,
+                    },
                 },
-            },
+            };
+            let mut created = None;
+            gpu.video_device
+                .CreateVideoProcessorInputView(tex, vp_enum, &iv_desc, Some(&mut created))
+                .map_err(|e| map_gpu_err(gpu, "CreateVideoProcessorInputView", e))?;
+            let view = created
+                .ok_or_else(|| GpuError::Other("VideoProcessorInputView null".to_string()))?;
+            self.cached_ivs.insert(iv_key, view.clone());
+            view
         };
-        let mut iv = None;
-        gpu.video_device
-            .CreateVideoProcessorInputView(tex, vp_enum, &iv_desc, Some(&mut iv))
-            .map_err(|e| map_gpu_err(gpu, "CreateVideoProcessorInputView", e))?;
 
         let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
-            pInputSurface: ManuallyDrop::new(iv),
+            pInputSurface: ManuallyDrop::new(Some(iv)),
             ..Default::default()
         }];
         let blt_res = gpu.video_context.VideoProcessorBlt(vp, ov, 0, &streams);
@@ -1390,7 +1525,12 @@ impl VideoBlitter {
         drop(_gpu_guard);
         if let Err(e) = blt_res {
             self.cached_ov = None;
+            self.cached_ivs.clear();
             return Err(map_gpu_err(gpu, "VideoProcessorBlt", e));
+        }
+
+        if sh.hwnd_gen.load(Ordering::Acquire) != expected_gen || !IsWindow(self.hwnd).as_bool() {
+            return Err(GpuError::Other("HWND changed before Present".to_string()));
         }
 
         let pres = self.swapchain.Present(0, DXGI_PRESENT(0));
@@ -1401,6 +1541,7 @@ impl VideoBlitter {
         }
         if pres.is_err() {
             self.cached_ov = None;
+            self.cached_ivs.clear();
             return Err(map_gpu_hr(gpu, "SwapChain Present", pres));
         }
         Ok(BlitOutcome::Presented)
@@ -1453,7 +1594,11 @@ impl Drop for HighResTimer {
 }
 
 unsafe fn is_hwnd_renderable(hwnd: HWND) -> bool {
-    if hwnd.0.is_null() {
+    if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+        return false;
+    }
+    let mut r = RECT::default();
+    if GetClientRect(hwnd, &mut r).is_err() {
         return false;
     }
     #[cfg(not(test))]
@@ -1465,11 +1610,8 @@ unsafe fn is_hwnd_renderable(hwnd: HWND) -> bool {
         if !root.0.is_null() && IsIconic(root).as_bool() {
             return false;
         }
-        let mut r = RECT::default();
-        if GetClientRect(hwnd, &mut r).is_ok() {
-            if (r.right - r.left) < 16 || (r.bottom - r.top) < 16 {
-                return false;
-            }
+        if (r.right - r.left) < 16 || (r.bottom - r.top) < 16 {
+            return false;
         }
     }
     true
@@ -1618,6 +1760,9 @@ impl GdiBlitter {
             return false;
         }
 
+        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+            return false;
+        }
         let mut rc = RECT::default();
         if GetClientRect(hwnd, &mut rc).is_err() {
             return false;
@@ -1667,6 +1812,26 @@ impl GdiBlitter {
                     *p.add(3) = 255;
                 }
                 x += 2;
+            }
+            // Handle trailing odd rightmost column (`w = 2n + 1`) cleanly.
+            if x < w {
+                let uv_x = if x + 1 < src_stride { x } else { x - 2 };
+                let u = *uv_row.add(uv_x) as i32 - 128;
+                let v = *uv_row.add(uv_x + 1) as i32 - 128;
+                let yy = (*y_row.add(x) as i32 - 16).max(0) * 298;
+                let mut r = (yy + 459 * v + 128) >> 8;
+                let mut g = (yy - 55 * u - 136 * v + 128) >> 8;
+                let mut b = (yy + 541 * u + 128) >> 8;
+                if br_scale != 256 {
+                    r = (r * br_scale) >> 8;
+                    g = (g * br_scale) >> 8;
+                    b = (b * br_scale) >> 8;
+                }
+                let p = out_row.add(x * 4);
+                *p = b.clamp(0, 255) as u8;
+                *p.add(1) = g.clamp(0, 255) as u8;
+                *p.add(2) = r.clamp(0, 255) as u8;
+                *p.add(3) = 255;
             }
         }
 
@@ -1740,6 +1905,108 @@ impl GdiBlitter {
     }
 }
 
+unsafe fn create_configured_video_mft(
+    codec: VideoCodec,
+    gpu: Option<&SharedGpu>,
+    allow_hw: bool,
+    sh: &NativeShared,
+) -> Result<(IMFTransform, bool, u32, u32, u32, u32, bool), String> {
+    match codec {
+        VideoCodec::H264 => create_configured_h264_mft(gpu, allow_hw, sh),
+        VideoCodec::Hevc => create_configured_hevc_mft(gpu, allow_hw, sh),
+    }
+}
+
+unsafe fn create_configured_hevc_mft(
+    gpu: Option<&SharedGpu>,
+    allow_hw: bool,
+    sh: &NativeShared,
+) -> Result<(IMFTransform, bool, u32, u32, u32, u32, bool), String> {
+    let in_info = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_HEVC,
+    };
+    let out_info = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_NV12,
+    };
+    let mut raw_activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    MFTEnumEx(
+        MFT_CATEGORY_VIDEO_DECODER,
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        Some(&in_info),
+        Some(&out_info),
+        &mut raw_activates,
+        &mut count,
+    )
+    .map_err(|e| format!("MFTEnumEx(HEVC): {e}"))?;
+
+    if raw_activates.is_null() || count == 0 {
+        if !raw_activates.is_null() {
+            CoTaskMemFree(Some(raw_activates as *const _));
+        }
+        return Err("No Windows HEVC decoder MFT installed".to_string());
+    }
+
+    let mut activates: Vec<IMFActivate> = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        if let Some(act) = std::ptr::read(raw_activates.add(i)) {
+            activates.push(act);
+        }
+    }
+    CoTaskMemFree(Some(raw_activates as *const _));
+
+    let try_activate = |try_hw: bool| -> Result<(IMFTransform, u32, u32, u32, u32, bool), String> {
+        let mut last_err = "HEVC MFT activation failed".to_string();
+        for act in &activates {
+            let Ok(mft) = act.ActivateObject::<IMFTransform>() else {
+                continue;
+            };
+            if try_hw {
+                let Some(g) = gpu else {
+                    continue;
+                };
+                if mft
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, g.dxgi_manager.as_raw() as usize)
+                    .is_err()
+                {
+                    continue;
+                }
+            }
+            let Ok(in_mt) = MFCreateMediaType() else {
+                continue;
+            };
+            let _ = in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+            let _ = in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_HEVC);
+            let _ = in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+            if let Err(e) = mft.SetInputType(0, &in_mt, 0) {
+                last_err = format!("HEVC SetInputType: {e}");
+                continue;
+            }
+            match configure_h264_output(&mft, sh) {
+                Ok((sw, sh_h, dw, dh, ps)) => {
+                    let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                    let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                    return Ok((mft, sw, sh_h, dw, dh, ps));
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    };
+
+    if allow_hw && gpu.is_some() {
+        if let Ok((mft, sw, sh_h, dw, dh, ps)) = try_activate(true) {
+            return Ok((mft, true, sw, sh_h, dw, dh, ps));
+        }
+    }
+    let (mft, sw, sh_h, dw, dh, ps) = try_activate(false)?;
+    Ok((mft, false, sw, sh_h, dw, dh, ps))
+}
+
 unsafe fn create_configured_h264_mft(
     gpu: Option<&SharedGpu>,
     allow_hw: bool,
@@ -1787,11 +2054,14 @@ unsafe fn destroy_blitter(blitter: &mut Option<VideoBlitter>, gpu: Option<&Share
     if let Some(mut old) = blitter.take() {
         if let Some(g) = gpu {
             let _g = g.blt_lock.lock().unwrap_or_else(|e| e.into_inner());
+            old.cached_ivs.clear();
             old.cached_ov = None;
             old.vp = None;
             old.vp_enum = None;
             drop(old);
             g.context.Flush();
+        } else {
+            old.cached_ivs.clear();
         }
     }
 }
@@ -1818,7 +2088,7 @@ fn record_presented_frame(frame_ts_window: &mut VecDeque<Instant>, sh: &NativeSh
 }
 
 fn run_video_thread(
-    hwnd_raw: isize,
+    _hwnd_raw: isize,
     vid_q: Arc<BoundedQueue<VideoEsPkt>>,
     sess_stop: Arc<AtomicBool>,
     sh: Arc<NativeShared>,
@@ -1827,20 +2097,24 @@ fn run_video_thread(
     let _vid_close_guard = QueueCloseGuard(vid_q.clone());
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(_com_guard) = ComMtaGuard::enter() else {
+            return;
+        };
         if ensure_mf_started().is_err() {
             return;
         }
         let mut gpu: Option<Arc<SharedGpu>> = shared_gpu().ok();
-        let allow_hw = sh.hwdec.load(Ordering::Relaxed);
+        let mut requested_hw = sh.hwdec.load(Ordering::Acquire);
+        let mut active_codec = VideoCodec::H264;
+        let mut mft_opt: Option<IMFTransform> = None;
+        let mut using_hw = false;
+        let mut surf_w = 0u32;
+        let mut surf_h = 0u32;
+        let mut disp_w = 0u32;
+        let mut disp_h = 0u32;
+        let mut provides_samples = false;
 
-        let Ok((mut mft, mut using_hw, mut surf_w, mut surf_h, mut disp_w, mut disp_h, mut provides_samples)) =
-            create_configured_h264_mft(gpu.as_deref(), allow_hw, &sh)
-        else {
-            return;
-        };
-
-        let initial_hwnd = HWND(hwnd_raw as *mut _);
+        let (initial_hwnd, _) = sh.load_hwnd_with_gen();
         let mut blitter: Option<VideoBlitter> = if let Some(ref g) = gpu {
             if is_hwnd_renderable(initial_hwnd) {
                 match VideoBlitter::new(g, initial_hwnd) {
@@ -1865,7 +2139,7 @@ fn run_video_thread(
         };
         let mut nv12_uploader: Option<Nv12GpuUploader> = None;
         let mut gdi_blitter: Option<GdiBlitter> = None;
-        let mut last_blitter_fail: Option<Instant> = None;
+        let mut last_blitter_fail: Option<(Instant, u64)> = None;
         let mut was_hidden = false;
         let pace_timer = HighResTimer::new();
 
@@ -1882,20 +2156,106 @@ fn run_video_thread(
                 continue;
             }
 
+            // Runtime hwdec toggle: recreate MFT cleanly when requested_hw changes (without spin-looping
+            // if hardware decode is unavailable on this machine and falls back to CPU).
+            let want_hw = sh.hwdec.load(Ordering::Acquire);
+            if want_hw != requested_hw {
+                requested_hw = want_hw;
+                if let Some(old_mft) = mft_opt.as_ref() {
+                    if want_hw != using_hw {
+                        let _ = old_mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                        if using_hw {
+                            let _ = old_mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                        }
+                        if let Some(b) = blitter.as_mut() {
+                            b.clear_input_views();
+                        }
+                        if want_hw {
+                            nv12_uploader = None;
+                            if gpu.is_none() {
+                                gpu = shared_gpu().ok();
+                            }
+                        }
+                        mft_opt = None;
+                        if let Ok((new_mft, new_hw, sw, sh_h, dw, dh, ps)) =
+                            create_configured_video_mft(active_codec, gpu.as_deref(), want_hw, &sh)
+                        {
+                            mft_opt = Some(new_mft);
+                            using_hw = new_hw;
+                            surf_w = sw;
+                            surf_h = sh_h;
+                            disp_w = dw;
+                            disp_h = dh;
+                            provides_samples = ps;
+                            got_sps = false;
+                            hw_consec_errors = 0;
+                        }
+                    }
+                }
+            }
+
+            // Promptly release swapchain if Qt detached (hwnd=0) or destroyed the child HWND.
+            let (cur_hwnd, _) = sh.load_hwnd_with_gen();
+            if cur_hwnd.0.is_null() || !IsWindow(cur_hwnd).as_bool() {
+                destroy_blitter(&mut blitter, gpu.as_deref());
+            }
+
             let pkt = match vid_q.pop_timeout(Duration::from_millis(30)) {
                 Some(Some(p)) => p,
                 Some(None) => continue,
                 None => break,
             };
 
+            // Lazily create (or recreate on codec switch) the video decoder MFT for H.264 / HEVC.
+            if mft_opt.is_none() || pkt.codec != active_codec {
+                if let Some(old_mft) = mft_opt.take() {
+                    let _ = old_mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                    if using_hw {
+                        let _ = old_mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                    }
+                    if let Some(b) = blitter.as_mut() {
+                        b.clear_input_views();
+                    }
+                }
+                active_codec = pkt.codec;
+                let cur_want_hw = sh.hwdec.load(Ordering::Acquire);
+                requested_hw = cur_want_hw;
+                match create_configured_video_mft(active_codec, gpu.as_deref(), cur_want_hw, &sh) {
+                    Ok((new_mft, new_hw, sw, sh_h, dw, dh, ps)) => {
+                        mft_opt = Some(new_mft);
+                        using_hw = new_hw;
+                        surf_w = sw;
+                        surf_h = sh_h;
+                        disp_w = dw;
+                        disp_h = dh;
+                        provides_samples = ps;
+                        got_sps = false;
+                        hw_consec_errors = 0;
+                        sh.set_decoder_status(None);
+                    }
+                    Err(_) => {
+                        if active_codec == VideoCodec::Hevc {
+                            sh.set_decoder_status(Some("HEVC codec missing"));
+                        } else {
+                            sh.set_decoder_status(Some("Video decoder failed"));
+                        }
+                        break;
+                    }
+                }
+            }
+
             if !got_sps {
-                if !contains_h264_sps(&pkt.data) {
+                if !contains_video_sps(active_codec, &pkt.data) {
                     continue;
                 }
                 got_sps = true;
             }
 
-            // Fresh immutable IMFSample for H.264 ProcessInput (MFT holds input refs asynchronously!)
+            let Some(ref mft) = mft_opt else {
+                break;
+            };
+
+            // Fresh immutable IMFSample for H.264/HEVC ProcessInput (MFT holds input refs asynchronously!)
             let Ok(sample) = MFCreateSample() else {
                 continue;
             };
@@ -1923,7 +2283,7 @@ fn run_video_thread(
                 } else if e.code() == MF_E_NOTACCEPTING {
                     let out_err = drain_video_outputs(
                         gpu.as_deref(),
-                        &mft,
+                        mft,
                         &mut blitter,
                         &mut nv12_uploader,
                         &mut gdi_blitter,
@@ -1962,7 +2322,7 @@ fn run_video_thread(
             if !gpu_device_lost
                 && drain_video_outputs(
                     gpu.as_deref(),
-                    &mft,
+                    mft,
                     &mut blitter,
                     &mut nv12_uploader,
                     &mut gdi_blitter,
@@ -1985,11 +2345,13 @@ fn run_video_thread(
             }
 
             // Full GPU TDR recovery: invalidate dead SharedGpu, drop GPU blitter/uploader/MFT,
-            // recreate SharedGpu + MFT (or degrade cleanly to CPU H.264 + GDI if GPU stays down).
+            // recreate SharedGpu + MFT (or degrade cleanly to CPU + GDI if GPU stays down).
             if gpu_device_lost {
-                let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                if using_hw {
-                    let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                if let Some(old_mft) = mft_opt.take() {
+                    let _ = old_mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                    if using_hw {
+                        let _ = old_mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                    }
                 }
                 nv12_uploader = None;
                 destroy_blitter(&mut blitter, gpu.as_deref());
@@ -2000,10 +2362,11 @@ fn run_video_thread(
                     std::thread::sleep(Duration::from_millis(120));
                     shared_gpu().ok()
                 });
-                let want_hw = sh.hwdec.load(Ordering::Relaxed);
-                match create_configured_h264_mft(gpu.as_deref(), want_hw, &sh) {
+                let cur_want_hw = sh.hwdec.load(Ordering::Acquire);
+                requested_hw = cur_want_hw;
+                match create_configured_video_mft(active_codec, gpu.as_deref(), cur_want_hw, &sh) {
                     Ok((new_mft, new_hw, sw, sh_h, dw, dh, ps)) => {
-                        mft = new_mft;
+                        mft_opt = Some(new_mft);
                         using_hw = new_hw;
                         surf_w = sw;
                         surf_h = sh_h;
@@ -2024,12 +2387,17 @@ fn run_video_thread(
                 if fatal_hw_err {
                     hw_consec_errors += 1;
                     if hw_consec_errors >= 5 {
-                        let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                        let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                        if let Some(old_mft) = mft_opt.take() {
+                            let _ = old_mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                            let _ = old_mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                        }
+                        if let Some(b) = blitter.as_mut() {
+                            b.clear_input_views();
+                        }
                         if let Ok((sw_mft, _, sw, sh_h, dw, dh, ps)) =
-                            create_configured_h264_mft(gpu.as_deref(), false, &sh)
+                            create_configured_video_mft(active_codec, gpu.as_deref(), false, &sh)
                         {
-                            mft = sw_mft;
+                            mft_opt = Some(sw_mft);
                             using_hw = false;
                             surf_w = sw;
                             surf_h = sh_h;
@@ -2038,6 +2406,8 @@ fn run_video_thread(
                             provides_samples = ps;
                             got_sps = false;
                             hw_consec_errors = 0;
+                        } else {
+                            break;
                         }
                     }
                 } else {
@@ -2046,14 +2416,16 @@ fn run_video_thread(
             }
         }
 
-        let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-        if using_hw {
-            let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+        if let Some(mft) = mft_opt.take() {
+            let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            if using_hw {
+                let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
+            drop(mft);
         }
         drop(nv12_uploader);
         drop(gdi_blitter);
         destroy_blitter(&mut blitter, gpu.as_deref());
-        drop(mft);
     }
 }
 
@@ -2061,19 +2433,25 @@ fn run_video_thread(
 unsafe fn present_gpu_texture(
     gpu: &SharedGpu,
     wanted: HWND,
+    wanted_gen: u64,
     tex: &ID3D11Texture2D,
     sub: u32,
     disp_w: u32,
     disp_h: u32,
     blitter: &mut Option<VideoBlitter>,
-    last_blitter_fail: &mut Option<Instant>,
+    last_blitter_fail: &mut Option<(Instant, u64)>,
     gpu_device_lost: &mut bool,
     sh: &NativeShared,
 ) -> Option<BlitOutcome> {
+    if sh.hwnd_gen.load(Ordering::Acquire) != wanted_gen || !IsWindow(wanted).as_bool() {
+        destroy_blitter(blitter, Some(gpu));
+        return None;
+    }
     let need_rebind = blitter.as_ref().map(|b| b.hwnd != wanted).unwrap_or(true);
     if need_rebind {
+        // Bypass the 250ms backoff immediately when hwnd_gen has advanced (freshly reparented HWND).
         let backoff_ok = last_blitter_fail
-            .map(|t| t.elapsed() >= Duration::from_millis(250))
+            .map(|(t, fail_gen)| fail_gen != wanted_gen || t.elapsed() >= Duration::from_millis(250))
             .unwrap_or(true);
         if backoff_ok {
             destroy_blitter(blitter, Some(gpu));
@@ -2087,14 +2465,14 @@ unsafe fn present_gpu_texture(
                         *gpu_device_lost = true;
                         return None;
                     }
-                    *last_blitter_fail = Some(Instant::now());
+                    *last_blitter_fail = Some((Instant::now(), wanted_gen));
                 }
             }
         }
     }
     let br = sh.brightness_x100.load(Ordering::Relaxed);
     if let Some(b) = blitter.as_mut() {
-        match b.blit_and_present(gpu, tex, sub, disp_w, disp_h, br) {
+        match b.blit_and_present(gpu, tex, sub, disp_w, disp_h, br, sh, wanted_gen) {
             Ok(outcome) => {
                 *last_blitter_fail = None;
                 Some(outcome)
@@ -2104,7 +2482,7 @@ unsafe fn present_gpu_texture(
                 if err.is_device_removed() {
                     *gpu_device_lost = true;
                 } else {
-                    *last_blitter_fail = Some(Instant::now());
+                    *last_blitter_fail = Some((Instant::now(), wanted_gen));
                 }
                 None
             }
@@ -2114,7 +2492,7 @@ unsafe fn present_gpu_texture(
     }
 }
 
-/// Drains decoded frames from the H.264 MFT. Returns `true` if a non-recoverable MFT error occurred.
+/// Drains decoded frames from the video MFT. Returns `true` if a non-recoverable MFT error occurred.
 #[allow(clippy::too_many_arguments)]
 unsafe fn drain_video_outputs(
     gpu: Option<&SharedGpu>,
@@ -2122,7 +2500,7 @@ unsafe fn drain_video_outputs(
     blitter: &mut Option<VideoBlitter>,
     nv12_uploader: &mut Option<Nv12GpuUploader>,
     gdi_blitter: &mut Option<GdiBlitter>,
-    last_blitter_fail: &mut Option<Instant>,
+    last_blitter_fail: &mut Option<(Instant, u64)>,
     gpu_device_lost: &mut bool,
     was_hidden: &mut bool,
     pace_timer: &HighResTimer,
@@ -2183,9 +2561,11 @@ unsafe fn drain_video_outputs(
                     let drop_late =
                         pace_to_clock(pts_us, fallback_wall_start, pace_timer, sess_stop, sh);
                     if !drop_late {
-                        let wanted = HWND(sh.target_hwnd.load(Ordering::Acquire) as *mut _);
-                        // Skip all rendering work when tile is hidden, minimized, or too small.
-                        if !is_hwnd_renderable(wanted) {
+                        let (wanted, wanted_gen) = sh.load_hwnd_with_gen();
+                        if wanted.0.is_null() || !IsWindow(wanted).as_bool() {
+                            destroy_blitter(blitter, gpu);
+                            *was_hidden = true;
+                        } else if !is_hwnd_renderable(wanted) {
                             *was_hidden = true;
                         } else {
                             if *was_hidden {
@@ -2209,6 +2589,7 @@ unsafe fn drain_video_outputs(
                                             if present_gpu_texture(
                                                 g,
                                                 wanted,
+                                                wanted_gen,
                                                 &tex,
                                                 sub,
                                                 *disp_w,
@@ -2239,6 +2620,9 @@ unsafe fn drain_video_outputs(
                                                     stride * (*surf_h as usize * 3 / 2)
                                                 });
                                             if let Some(g) = gpu {
+                                                let prev_ptr = nv12_uploader
+                                                    .as_ref()
+                                                    .map(|u| u.gpu_tex.as_raw() as usize);
                                                 match Nv12GpuUploader::upload(
                                                     nv12_uploader,
                                                     g,
@@ -2249,9 +2633,15 @@ unsafe fn drain_video_outputs(
                                                     cur_len,
                                                 ) {
                                                     Ok(tex) => {
+                                                        if prev_ptr != Some(tex.as_raw() as usize) {
+                                                            if let Some(b) = blitter.as_mut() {
+                                                                b.clear_input_views();
+                                                            }
+                                                        }
                                                         match present_gpu_texture(
                                                             g,
                                                             wanted,
+                                                            wanted_gen,
                                                             tex,
                                                             0,
                                                             *disp_w,
@@ -2268,12 +2658,19 @@ unsafe fn drain_video_outputs(
                                                                 presented = false;
                                                             }
                                                             None => {
-                                                                let gb = gdi_blitter
-                                                                    .get_or_insert_with(GdiBlitter::new);
-                                                                presented = gb.present_nv12(
-                                                                    wanted, scan0, stride, cur_len,
-                                                                    *surf_h, *disp_w, *disp_h, br,
-                                                                );
+                                                                if sh.hwnd_gen.load(Ordering::Acquire)
+                                                                    == wanted_gen
+                                                                {
+                                                                    let gb = gdi_blitter
+                                                                        .get_or_insert_with(
+                                                                            GdiBlitter::new,
+                                                                        );
+                                                                    presented = gb.present_nv12(
+                                                                        wanted, scan0, stride,
+                                                                        cur_len, *surf_h, *disp_w,
+                                                                        *disp_h, br,
+                                                                    );
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -2281,15 +2678,21 @@ unsafe fn drain_video_outputs(
                                                         if err.is_device_removed() {
                                                             *gpu_device_lost = true;
                                                         }
-                                                        let gb = gdi_blitter
-                                                            .get_or_insert_with(GdiBlitter::new);
-                                                        presented = gb.present_nv12(
-                                                            wanted, scan0, stride, cur_len, *surf_h,
-                                                            *disp_w, *disp_h, br,
-                                                        );
+                                                        if sh.hwnd_gen.load(Ordering::Acquire)
+                                                            == wanted_gen
+                                                        {
+                                                            let gb = gdi_blitter
+                                                                .get_or_insert_with(GdiBlitter::new);
+                                                            presented = gb.present_nv12(
+                                                                wanted, scan0, stride, cur_len,
+                                                                *surf_h, *disp_w, *disp_h, br,
+                                                            );
+                                                        }
                                                     }
                                                 }
-                                            } else {
+                                            } else if sh.hwnd_gen.load(Ordering::Acquire)
+                                                == wanted_gen
+                                            {
                                                 let gb = gdi_blitter
                                                     .get_or_insert_with(GdiBlitter::new);
                                                 presented = gb.present_nv12(
@@ -2306,6 +2709,9 @@ unsafe fn drain_video_outputs(
                                             let stride = (*surf_w).max(*disp_w) as usize;
                                             let len = cur_len as usize;
                                             if let Some(g) = gpu {
+                                                let prev_ptr = nv12_uploader
+                                                    .as_ref()
+                                                    .map(|u| u.gpu_tex.as_raw() as usize);
                                                 match Nv12GpuUploader::upload(
                                                     nv12_uploader,
                                                     g,
@@ -2316,9 +2722,15 @@ unsafe fn drain_video_outputs(
                                                     len,
                                                 ) {
                                                     Ok(tex) => {
+                                                        if prev_ptr != Some(tex.as_raw() as usize) {
+                                                            if let Some(b) = blitter.as_mut() {
+                                                                b.clear_input_views();
+                                                            }
+                                                        }
                                                         match present_gpu_texture(
                                                             g,
                                                             wanted,
+                                                            wanted_gen,
                                                             tex,
                                                             0,
                                                             *disp_w,
@@ -2335,12 +2747,19 @@ unsafe fn drain_video_outputs(
                                                                 presented = false;
                                                             }
                                                             None => {
-                                                                let gb = gdi_blitter
-                                                                    .get_or_insert_with(GdiBlitter::new);
-                                                                presented = gb.present_nv12(
-                                                                    wanted, ptr, stride, len, *surf_h,
-                                                                    *disp_w, *disp_h, br,
-                                                                );
+                                                                if sh.hwnd_gen.load(Ordering::Acquire)
+                                                                    == wanted_gen
+                                                                {
+                                                                    let gb = gdi_blitter
+                                                                        .get_or_insert_with(
+                                                                            GdiBlitter::new,
+                                                                        );
+                                                                    presented = gb.present_nv12(
+                                                                        wanted, ptr, stride, len,
+                                                                        *surf_h, *disp_w, *disp_h,
+                                                                        br,
+                                                                    );
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -2348,15 +2767,21 @@ unsafe fn drain_video_outputs(
                                                         if err.is_device_removed() {
                                                             *gpu_device_lost = true;
                                                         }
-                                                        let gb = gdi_blitter
-                                                            .get_or_insert_with(GdiBlitter::new);
-                                                        presented = gb.present_nv12(
-                                                            wanted, ptr, stride, len, *surf_h, *disp_w,
-                                                            *disp_h, br,
-                                                        );
+                                                        if sh.hwnd_gen.load(Ordering::Acquire)
+                                                            == wanted_gen
+                                                        {
+                                                            let gb = gdi_blitter
+                                                                .get_or_insert_with(GdiBlitter::new);
+                                                            presented = gb.present_nv12(
+                                                                wanted, ptr, stride, len, *surf_h,
+                                                                *disp_w, *disp_h, br,
+                                                            );
+                                                        }
                                                     }
                                                 }
-                                            } else {
+                                            } else if sh.hwnd_gen.load(Ordering::Acquire)
+                                                == wanted_gen
+                                            {
                                                 let gb = gdi_blitter
                                                     .get_or_insert_with(GdiBlitter::new);
                                                 presented = gb.present_nv12(
@@ -2378,6 +2803,9 @@ unsafe fn drain_video_outputs(
                 }
             }
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                if let Some(b) = blitter.as_mut() {
+                    b.clear_input_views();
+                }
                 if let Ok((sw, sh_h, dw, dh, ps)) = configure_h264_output(mft, sh) {
                     *surf_w = sw;
                     *surf_h = sh_h;
@@ -2416,12 +2844,13 @@ fn pace_to_clock(
     };
 
     let diff_us = pts_us - clock_us;
-    sh.avsync_ms.store(diff_us / 1000, Ordering::Relaxed);
 
     if diff_us < -160_000 {
+        sh.avsync_ms.store(diff_us / 1000, Ordering::Relaxed);
         return true; // drop late frame
     }
     if diff_us > 500_000 {
+        sh.avsync_ms.store(diff_us / 1000, Ordering::Relaxed);
         *fallback_wall = Some((Instant::now(), pts_us));
         return false;
     }
@@ -2438,11 +2867,18 @@ fn pace_to_clock(
             pace_timer.sleep_duration(rem.min(Duration::from_millis(8)));
         }
     }
+    // Measure final A/V sync right before present (after pacing sleep) so normal early frames report ~0ms.
+    let final_clock_us = sh.read_audio_clock_us().unwrap_or_else(|| {
+        let (t0, p0) = *fallback_wall.get_or_insert_with(|| (Instant::now(), pts_us));
+        p0 + t0.elapsed().as_micros() as i64
+    });
+    sh.avsync_ms
+        .store((pts_us - final_clock_us) / 1000, Ordering::Relaxed);
     false
 }
 
-/// Quick Annex-B scan for SPS (NAL type 7) so hardware decode starts with full sequence parameters.
-fn contains_h264_sps(data: &[u8]) -> bool {
+/// Quick Annex-B scan for SPS (H.264 NAL type 7, HEVC NAL type 33) so decode starts with full sequence parameters.
+fn contains_video_sps(codec: VideoCodec, data: &[u8]) -> bool {
     let mut i = 0;
     while i + 4 < data.len() {
         if data[i] == 0 && data[i + 1] == 0 {
@@ -2454,7 +2890,11 @@ fn contains_h264_sps(data: &[u8]) -> bool {
                 None
             };
             if let Some(p) = nal_pos {
-                if (data[p] & 0x1F) == 7 {
+                let is_sps = match codec {
+                    VideoCodec::H264 => (data[p] & 0x1F) == 7,
+                    VideoCodec::Hevc => ((data[p] >> 1) & 0x3F) == 33,
+                };
+                if is_sps {
                     return true;
                 }
                 i = p + 1;
@@ -2464,6 +2904,10 @@ fn contains_h264_sps(data: &[u8]) -> bool {
         i += 1;
     }
     false
+}
+
+fn contains_h264_sps(data: &[u8]) -> bool {
+    contains_video_sps(VideoCodec::H264, data)
 }
 
 // ================================================================================================
@@ -2794,7 +3238,9 @@ fn run_audio_thread(
     let _aud_close_guard = QueueCloseGuard(aud_q.clone());
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(_com_guard) = ComMtaGuard::enter() else {
+            return;
+        };
         let Ok(mft): Result<IMFTransform, _> =
             CoCreateInstance(&CLSID_CMS_AAC_DEC_MFT, None, CLSCTX_INPROC_SERVER)
         else {
@@ -3225,17 +3671,17 @@ mod tests {
 
         // Simulate out-of-order video PTS (B-frames) spanning 800ms
         assert!(vid_q.push(
-            VideoEsPkt { pts_us: 1_200_000, dts_us: 1_000_000, data: vec![] },
+            VideoEsPkt { codec: VideoCodec::H264, pts_us: 1_200_000, dts_us: 1_000_000, data: vec![] },
             &sess_stop,
             &sh
         ));
         assert!(vid_q.push(
-            VideoEsPkt { pts_us: 1_000_000, dts_us: 1_033_333, data: vec![] },
+            VideoEsPkt { codec: VideoCodec::H264, pts_us: 1_000_000, dts_us: 1_033_333, data: vec![] },
             &sess_stop,
             &sh
         ));
         assert!(vid_q.push(
-            VideoEsPkt { pts_us: 1_800_000, dts_us: 1_500_000, data: vec![] },
+            VideoEsPkt { codec: VideoCodec::H264, pts_us: 1_800_000, dts_us: 1_500_000, data: vec![] },
             &sess_stop,
             &sh
         ));
@@ -3305,10 +3751,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires MOLTO_TEST_TS capture file"]
     fn two_concurrent_native_players_share_one_d3d11_device() {
-        let Some(bytes) = load_test_ts() else {
-            return;
-        };
+        let bytes = load_test_ts().expect("set MOLTO_TEST_TS to a 1080p60 .ts capture file");
         let bytes = Arc::new(bytes);
         let mk_hwnd = || unsafe {
             CreateWindowExW(
@@ -3379,10 +3824,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires MOLTO_TEST_TS capture file"]
     fn native_d3d11va_decodes_real_1080p60_ts_offscreen() {
-        let Some(bytes) = load_test_ts() else {
-            return;
-        };
+        let bytes = load_test_ts().expect("set MOLTO_TEST_TS to a 1080p60 .ts capture file");
 
         // Create invisible offscreen HWND (never visible on desktop!)
         let hwnd = unsafe {
@@ -3441,10 +3885,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires MOLTO_TEST_TS capture file"]
     fn native_software_fallback_decodes_real_1080p60_ts_offscreen() {
-        let Some(bytes) = load_test_ts() else {
-            return;
-        };
+        let bytes = load_test_ts().expect("set MOLTO_TEST_TS to a 1080p60 .ts capture file");
 
         let hwnd = unsafe {
             CreateWindowExW(
@@ -3642,10 +4085,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires MOLTO_TEST_TS capture file"]
     fn native_aac_and_wasapi_decodes_real_twitch_audio() {
-        let Some(bytes) = load_test_ts() else {
-            return;
-        };
+        let bytes = load_test_ts().expect("set MOLTO_TEST_TS to a 1080p60 .ts capture file");
         let mut demux = TsDemuxer::new();
         let mut all_pkts = Vec::new();
         demux.push_bytes(&bytes, &mut all_pkts);

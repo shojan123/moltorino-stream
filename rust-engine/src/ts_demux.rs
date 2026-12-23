@@ -121,8 +121,11 @@ impl TsDemuxer {
             slice = tail;
         }
         if !slice.is_empty() {
-            self.rem[..slice.len()].copy_from_slice(slice);
-            self.rem_len = slice.len();
+            if let Some(rel) = slice.iter().position(|&b| b == 0x47) {
+                let aligned = &slice[rel..];
+                self.rem[..aligned.len()].copy_from_slice(aligned);
+                self.rem_len = aligned.len();
+            }
         }
     }
 
@@ -430,13 +433,11 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires MOLTO_TEST_TS capture file"]
     fn demuxes_real_twitch_ts_if_present() {
-        let Some(bytes) = std::env::var("MOLTO_TEST_TS")
-            .ok()
-            .and_then(|p| std::fs::read(p).ok())
-        else {
-            return; // skip cleanly if MOLTO_TEST_TS sample is not configured
-        };
+        let path = std::env::var("MOLTO_TEST_TS")
+            .expect("set MOLTO_TEST_TS to a real Twitch .ts capture file");
+        let bytes = std::fs::read(&path).expect("failed to read MOLTO_TEST_TS file");
         let mut demux = TsDemuxer::new();
         let mut pkts = Vec::new();
         demux.push_bytes(&bytes[..bytes.len().min(512 * 1024)], &mut pkts);

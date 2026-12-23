@@ -1,0 +1,139 @@
+diff --git a/src/Application.cpp b/src/Application.cpp
+index f8c6ac5..8a0f867 100644
+--- a/src/Application.cpp
++++ b/src/Application.cpp
+@@ -93,6 +93,7 @@
+ #include <miniaudio.h>
+ #include <QApplication>
+ #include <QDateTime>
++#include <QPixmapCache>
+ #include <QTimer>
+ #include <QUrl>
+ #include <QUrlQuery>
+@@ -103,7 +104,7 @@ using namespace chatterino;
+ 
+ const QString BTTV_LIVE_UPDATES_URL = "wss://sockets.betterttv.net/ws";
+ const QString SEVENTV_EVENTAPI_URL = "wss://events.7tv.io/v3";
+-constexpr int STARTUP_MEMORY_RELIEF_DELAY_MS = 30'000;
++constexpr int STARTUP_MEMORY_RELIEF_DELAY_MS = 12'000;
+ 
+ std::atomic<bool> STOPPED{false};
+ std::atomic<bool> ABOUT_TO_QUIT{false};
+@@ -421,6 +422,9 @@ void Application::connect()
+ 
+ int Application::run()
+ {
++    // Cap Qt global pixmap cache to 16 MB so UI icons/thumbnails don't bloat RAM
++    QPixmapCache::setCacheLimit(16384);
++
+     QTimer::singleShot(0, this->chatRecordings.get(), [this] {
+         this->chatRecordings->checkRecovery();
+     });
+diff --git a/src/messages/Image.cpp b/src/messages/Image.cpp
+index 0bfb37e..02f7173 100644
+--- a/src/messages/Image.cpp
++++ b/src/messages/Image.cpp
+@@ -41,10 +41,10 @@
+ 
+ const auto IMAGE_POOL_CLEANUP_INTERVAL = std::chrono::minutes(1);
+ 
+-const auto IMAGE_POOL_IMAGE_LIFETIME = std::chrono::minutes(10);
++const auto IMAGE_POOL_IMAGE_LIFETIME = std::chrono::minutes(5);
+ 
+-constexpr int64_t IMAGE_POOL_MAX_BYTES = 256LL * 1024 * 1024;
+-constexpr int64_t IMAGE_POOL_TARGET_BYTES = 192LL * 1024 * 1024;
++constexpr int64_t IMAGE_POOL_MAX_BYTES = 128LL * 1024 * 1024;
++constexpr int64_t IMAGE_POOL_TARGET_BYTES = 96LL * 1024 * 1024;
+ constexpr auto IMAGE_POOL_ACTIVE_IMAGE_GRACE = std::chrono::seconds(5);
+ constexpr auto STREAMING_GIF_RECENT_PAINT = std::chrono::seconds(2);
+ 
+@@ -78,8 +78,8 @@ namespace chatterino::detail {
+ class PickerImageReservation
+ {
+ public:
+-    static constexpr int64_t LIMIT = 48LL * 1024 * 1024;
+-    static constexpr int64_t PER_IMAGE = 4LL * 1024 * 1024;
++    static constexpr int64_t LIMIT = 24LL * 1024 * 1024;
++    static constexpr int64_t PER_IMAGE = 2LL * 1024 * 1024;
+ 
+     static std::shared_ptr<PickerImageReservation> acquire()
+     {
+diff --git a/src/messages/Image.hpp b/src/messages/Image.hpp
+index 72cf360..635fc94 100644
+--- a/src/messages/Image.hpp
++++ b/src/messages/Image.hpp
+@@ -93,7 +93,7 @@ class Image : public std::enable_shared_from_this<Image>
+ {
+ public:
+ 
+-    static constexpr int maxBytesRam = 20 * 1024 * 1024;
++    static constexpr int maxBytesRam = 8 * 1024 * 1024;
+ 
+     ~Image();
+ 
+diff --git a/src/singletons/helper/GifTimer.cpp b/src/singletons/helper/GifTimer.cpp
+index fe023a0..ba327a0 100644
+--- a/src/singletons/helper/GifTimer.cpp
++++ b/src/singletons/helper/GifTimer.cpp
+@@ -8,8 +8,10 @@
+ #include "messages/Image.hpp"
+ #include "singletons/Settings.hpp"
+ #include "singletons/WindowManager.hpp"
++#include "util/DebugCount.hpp"
+ 
+ #include <QApplication>
++#include <QWidget>
+ 
+ namespace chatterino {
+ 
+@@ -68,7 +70,10 @@ void GIFTimer::initialize()
+         {
+             getApp()->getWindows()->repaintTwitchGifs();
+         }
+-        getApp()->getWindows()->repaintGifEmotes();
++        if (DebugCount::get(DebugObject::AnimatedImage) > 0)
++        {
++            getApp()->getWindows()->repaintGifEmotes();
++        }
+     });
+ }
+ 
+@@ -79,6 +84,24 @@ bool GIFTimer::shouldAnimate() const
+         return false;
+     }
+ 
++    if (this->openOverlayWindows_ == 0)
++    {
++        // Skip 50 Hz GIF repaint work completely when all Moltorino windows are minimized/hidden!
++        bool anyVisible = false;
++        for (const QWidget *w : QApplication::topLevelWidgets())
++        {
++            if (w != nullptr && w->isVisible() && !w->isMinimized())
++            {
++                anyVisible = true;
++                break;
++            }
++        }
++        if (!anyVisible)
++        {
++            return false;
++        }
++    }
++
+     return !getSettings()->animationsWhenFocused ||
+            this->openOverlayWindows_ != 0 ||
+            QApplication::activeWindow() != nullptr;
+diff --git a/src/util/MemoryReclaimer.cpp b/src/util/MemoryReclaimer.cpp
+index 5653be0..fc0b890 100644
+--- a/src/util/MemoryReclaimer.cpp
++++ b/src/util/MemoryReclaimer.cpp
+@@ -175,7 +175,8 @@ detail::MemoryReliefCoordinator &memoryReliefCoordinator()
+ 
+ void requestMemoryPressureRelief()
+ {
+-#if (defined(Q_OS_LINUX) && defined(__GLIBC__)) || defined(Q_OS_MACOS)
++#if (defined(Q_OS_WIN) && defined(_MSC_VER)) || \
++    (defined(Q_OS_LINUX) && defined(__GLIBC__)) || defined(Q_OS_MACOS)
+     auto *application = QCoreApplication::instance();
+     if (application == nullptr || QCoreApplication::closingDown())
+     {

@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  rust-engine:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust-engine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run offline Rust unit & integration tests
+        run: cargo test -- --nocapture
+      - name: Build release cdylib
+        run: cargo build --release

@@ -1,19 +1,209 @@
-use crate::http::{percent_encode, resolve_url, HttpClient};
+use crate::http::{percent_encode, resolve_url, CancelToken, HttpClient};
 use crate::timeutil::parse_iso8601_utc_ms;
 use std::collections::VecDeque;
 use std::io::Read;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+
 const TWITCH_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+const PLAYBACK_ACCESS_TOKEN_HASH: &str =
+    "0828119ded1c13477966434e15800ff57ddacf13ba1911c129dc2200705b0712";
 const PIPE_CAPACITY: usize = 2 * 1024 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-pub const LIVE_DVR_MAX_BYTES: usize = 96 * 1024 * 1024;
-pub const LIVE_DVR_MAX_DURATION_MS: u64 = 300_000;
+pub const LIVE_DVR_MAX_BYTES: usize = 256 * 1024 * 1024;
+pub const LIVE_DVR_MAX_DURATION_MS: u64 = 900_000;
+
+fn twitch_client_id() -> String {
+    std::env::var("MOLTO_TWITCH_CLIENT_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| TWITCH_CLIENT_ID.to_string())
+}
+
+fn twitch_oauth_header() -> Option<String> {
+    std::env::var("MOLTO_TWITCH_OAUTH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|tok| {
+            if tok.starts_with("OAuth ") || tok.starts_with("Bearer ") {
+                tok
+            } else {
+                format!("OAuth {tok}")
+            }
+        })
+}
+
+fn build_twitch_gql_headers() -> Vec<(String, String)> {
+    let mut hdrs = vec![
+        ("Client-ID".to_string(), twitch_client_id()),
+        ("Content-Type".to_string(), "application/json".to_string()),
+        ("Accept".to_string(), "*/*".to_string()),
+    ];
+    if let Some(auth) = twitch_oauth_header() {
+        hdrs.push(("Authorization".to_string(), auth));
+    }
+    hdrs
+}
+
+fn extract_gql_error_message(v: &serde_json::Value) -> Option<String> {
+    let errs = v.get("errors")?.as_array()?;
+    let mut msgs = Vec::new();
+    for err in errs {
+        if let Some(m) = err.get("message").and_then(|x| x.as_str()) {
+            let m = m.trim();
+            if !m.is_empty() {
+                msgs.push(m.to_string());
+            }
+        }
+    }
+    if msgs.is_empty() {
+        None
+    } else {
+        Some(msgs.join("; "))
+    }
+}
+
+/// Owned handle to a running stream ingestion worker thread (`molto-llhls-*`),
+/// supporting immediate I/O + child-process cancellation and bounded synchronous join.
+pub struct StreamWorkerHandle {
+    join_handle: Option<std::thread::JoinHandle<()>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    cancel: Arc<CancelToken>,
+}
+
+impl StreamWorkerHandle {
+    /// Signals cancellation (terminating any active child process and aborting blocking I/O),
+    /// then waits up to `max_wait` for the worker thread to exit and joins it cleanly.
+    pub fn stop_and_join(&mut self, max_wait: Duration) -> bool {
+        self.cancel.cancel();
+        let deadline = Instant::now() + max_wait;
+        let (lock, cv) = &*self.done;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let slice = rem.min(Duration::from_millis(25));
+            let (g, _) = cv
+                .wait_timeout(finished, slice)
+                .unwrap_or_else(|e| e.into_inner());
+            finished = g;
+            if !*finished {
+                // Re-pulse I/O & child cancel in case worker entered a syscall just after cancel().
+                self.cancel.terminate_child();
+                self.cancel.cancel_io();
+            }
+        }
+        let is_done = *finished;
+        drop(finished);
+        if is_done {
+            if let Some(h) = self.join_handle.take() {
+                let _ = h.join();
+            }
+        }
+        is_done
+    }
+
+    pub fn cancel_io(&self) {
+        self.cancel.cancel_io();
+    }
+}
+
+struct WorkerDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cv.notify_all();
+    }
+}
+
+/// Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so spawned `streamlink.exe`
+/// children can never leak as orphans if the host process exits abruptly.
+struct ChildJobGuard(HANDLE);
+
+impl ChildJobGuard {
+    fn assign(child: &Child) -> Option<Self> {
+        unsafe {
+            let job = CreateJobObjectW(None, None).ok()?;
+            if job.is_invalid() || job.0.is_null() {
+                return None;
+            }
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .is_ok();
+            if !ok {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            let proc_handle = HANDLE(child.as_raw_handle() as *mut _);
+            if AssignProcessToJobObject(job, proc_handle).is_err() {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+}
+
+impl Drop for ChildJobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// RAII child reaper that guarantees `child.kill()` + `child.wait()` on every exit/error path.
+struct ChildKillOnDrop(Option<Child>);
+
+impl ChildKillOnDrop {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_ref(&self) -> Option<&Child> {
+        self.0.as_ref()
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for ChildKillOnDrop {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -496,6 +686,7 @@ struct SeekHubInner {
     dvr_segments: VecDeque<DvrSegment>,
     dvr_total_bytes: usize,
     dvr_next_ms: u64,
+    dvr_next_seq: u64,
     dvr_max_bytes: usize,
     dvr_max_duration_ms: u64,
 
@@ -566,6 +757,7 @@ impl SeekHub {
                 dvr_segments: VecDeque::new(),
                 dvr_total_bytes: 0,
                 dvr_next_ms: 0,
+                dvr_next_seq: 1,
                 dvr_max_bytes,
                 dvr_max_duration_ms,
                 live_sink: Some(initial_pipe),
@@ -711,7 +903,17 @@ impl SeekHub {
             if delta_ms > 0 && raw_target.saturating_add(2500) >= end_ms {
                 return Ok(None); // Snap back to live edge
             }
-            Ok(Some(raw_target))
+            let cur_idx = find_dvr_segment_idx(&g.dvr_segments, cur_pos).unwrap_or(0);
+            let mut cand_idx = find_dvr_segment_idx(&g.dvr_segments, raw_target).unwrap_or(0);
+            if delta_ms < 0 && cand_idx == cur_idx && cur_idx > 0 {
+                cand_idx = cur_idx - 1;
+            } else if delta_ms > 0
+                && cand_idx == cur_idx
+                && cur_idx + 1 < g.dvr_segments.len()
+            {
+                cand_idx = cur_idx + 1;
+            }
+            Ok(Some(g.dvr_segments[cand_idx].start_ms))
         }
     }
 
@@ -771,7 +973,7 @@ impl SeekHub {
         g.dvr_init_map = Some(bytes);
     }
 
-    fn push_dvr_segment(&self, seq: u64, duration_ms: u64, data: Vec<u8>) {
+    fn push_dvr_segment(&self, _hls_seq: u64, duration_ms: u64, data: Vec<u8>) {
         if data.is_empty() {
             return;
         }
@@ -779,10 +981,15 @@ impl SeekHub {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let dur = duration_ms.clamp(250, 30_000);
             let start_ms = g.dvr_next_ms;
+            // Always assign a strictly monotonic internal DVR sequence ID so Twitch edge
+            // server MEDIA-SEQUENCE resets (after ~4-5 min playlist rotation / reconnect)
+            // never break or stall `run_live_dvr_feeder`'s `s.seq >= next_seq` scan!
+            let internal_seq = g.dvr_next_seq;
+            g.dvr_next_seq = g.dvr_next_seq.saturating_add(1);
             g.dvr_next_ms = g.dvr_next_ms.saturating_add(dur);
             g.dvr_total_bytes = g.dvr_total_bytes.saturating_add(data.len());
             g.dvr_segments.push_back(DvrSegment {
-                seq,
+                seq: internal_seq,
                 start_ms,
                 duration_ms: dur,
                 data,
@@ -991,7 +1198,15 @@ fn run_live_dvr_feeder(
                     break None;
                 }
                 if let Some(seg) = g.dvr_segments.iter().find(|s| s.seq >= next_seq) {
-                    break Some((seg.seq, seg.data.clone()));
+                    let seq = seg.seq;
+                    let start_ms = seg.start_ms;
+                    let data = seg.data.clone();
+                    if seq > next_seq {
+                        // Oldest segment caught up past our paused/slow DVR cursor; keep anchor accurate.
+                        g.anchor_ms = start_ms;
+                        g.anchor_seq = seq;
+                    }
+                    break Some((seq, data));
                 }
                 let (ng, _) = hub
                     .cv
@@ -1147,10 +1362,17 @@ pub fn spawn_stream_worker(
     stop: Arc<AtomicBool>,
     seg_cancel: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
-) {
-    std::thread::Builder::new()
+    cancel: Arc<CancelToken>,
+) -> StreamWorkerHandle {
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_c = Arc::clone(&done);
+    let cancel_c = Arc::clone(&cancel);
+
+    let join_handle = std::thread::Builder::new()
         .name(format!("molto-llhls-{}", target.display_name()))
         .spawn(move || {
+            let _done_guard = WorkerDoneGuard(done_c);
+            let _thread_cancel = cancel_c.register_current_thread();
             match (&target, backend) {
                 (StreamTarget::Twitch(channel), BackendMode::NativeRustLlHls) => {
                     let mut fallback_url = target.canonical_url();
@@ -1175,6 +1397,7 @@ pub fn spawn_stream_worker(
                                 &desired_quality,
                                 &sink,
                                 &stop,
+                                &cancel_c,
                             );
                         }
                     }
@@ -1207,6 +1430,7 @@ pub fn spawn_stream_worker(
                                             &desired_quality,
                                             &pipe,
                                             &stop,
+                                            &cancel_c,
                                         );
                                     }
                                 }
@@ -1223,6 +1447,7 @@ pub fn spawn_stream_worker(
                                     &desired_quality,
                                     &pipe,
                                     &stop,
+                                    &cancel_c,
                                 );
                             }
                         }
@@ -1234,6 +1459,7 @@ pub fn spawn_stream_worker(
                         &desired_quality,
                         &pipe,
                         &stop,
+                        &cancel_c,
                     );
                     if pipe.bytes_received.load(Ordering::Relaxed) == 0
                         && !stop.load(Ordering::Relaxed)
@@ -1251,6 +1477,7 @@ pub fn spawn_stream_worker(
                                     &desired_quality,
                                     &pipe,
                                     &stop,
+                                    &cancel_c,
                                 );
                             }
                         }
@@ -1265,12 +1492,26 @@ pub fn spawn_stream_worker(
                         &desired_quality,
                         &pipe,
                         &stop,
+                        &cancel_c,
                     );
                 }
             }
             pipe.close();
         })
         .ok();
+
+    if join_handle.is_none() {
+        let (lock, cv) = &*done;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *g = true;
+        cv.notify_all();
+    }
+
+    StreamWorkerHandle {
+        join_handle,
+        done,
+        cancel,
+    }
 }
 
 const MAX_RESOLVE_FAILURES_FOR_FALLBACK: u32 = 4;
@@ -1309,11 +1550,11 @@ fn fetch_latest_twitch_vod_id(
     channel: &str,
     stop: &AtomicBool,
 ) -> Result<Option<String>, String> {
-    let headers = [
-        ("Client-ID", TWITCH_CLIENT_ID),
-        ("Content-Type", "application/json"),
-        ("Accept", "*/*"),
-    ];
+    let owned_headers = build_twitch_gql_headers();
+    let headers: Vec<(&str, &str)> = owned_headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let queries = [
         "query LatestVodArchive($login: String!) { user(login: $login) { id videos(first: 1, type: ARCHIVE, sort: TIME) { edges { node { id } } } } }",
         "query LatestVodAny($login: String!) { user(login: $login) { id videos(first: 1, sort: TIME) { edges { node { id } } } } }",
@@ -1332,15 +1573,15 @@ fn fetch_latest_twitch_vod_id(
                 if let Some(id) = parse_latest_vod_id_from_gql(&text) {
                     return Ok(Some(id));
                 }
-                if idx == 0 {
-                    // Only try fallback query if the user exists on Twitch
-                    let user_exists = serde_json::from_str::<serde_json::Value>(&text)
-                        .ok()
-                        .map(|v| v["data"]["user"].is_object())
-                        .unwrap_or(false);
-                    if !user_exists {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(gql_err) = extract_gql_error_message(&v) {
+                        return Err(format!("GQL VOD lookup error: {gql_err}"));
+                    }
+                    if idx == 0 && !v["data"]["user"].is_object() {
                         return Ok(None);
                     }
+                } else if idx == 0 {
+                    return Ok(None);
                 }
             }
             Ok((code, _)) => return Err(format!("GQL VOD lookup HTTP {code}")),
@@ -1350,49 +1591,122 @@ fn fetch_latest_twitch_vod_id(
     Ok(None)
 }
 
+fn parse_playback_token_response(
+    text: &str,
+    is_vod: bool,
+) -> Result<(String, String), String> {
+    let v = serde_json::from_str::<serde_json::Value>(text)
+        .map_err(|e| format!("Invalid GQL JSON: {e}"))?;
+    let field = if is_vod {
+        "videoPlaybackAccessToken"
+    } else {
+        "streamPlaybackAccessToken"
+    };
+    let tok = &v["data"][field];
+    if let (Some(val), Some(sig)) = (tok["value"].as_str(), tok["signature"].as_str()) {
+        if !val.is_empty() && !sig.is_empty() {
+            return Ok((val.to_string(), sig.to_string()));
+        }
+    }
+    if let Some(gql_err) = extract_gql_error_message(&v) {
+        return Err(format!("GQL error: {gql_err}"));
+    }
+    Err(if is_vod {
+        "Invalid GQL VOD token response".to_string()
+    } else {
+        "Invalid GQL token response".to_string()
+    })
+}
+
+fn build_playback_token_gql_body(
+    channel: &str,
+    vod_id: &str,
+    is_vod: bool,
+    player_type: &str,
+    use_persisted: bool,
+) -> String {
+    let vars = serde_json::json!({
+        "isLive": !is_vod,
+        "login": if is_vod { "" } else { channel },
+        "isVod": is_vod,
+        "vodID": if is_vod { vod_id } else { "" },
+        "playerType": player_type,
+        "platform": "web"
+    });
+    if use_persisted {
+        serde_json::json!({
+            "operationName": "PlaybackAccessToken",
+            "variables": vars,
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": PLAYBACK_ACCESS_TOKEN_HASH
+                }
+            }
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "operationName": "PlaybackAccessToken_Template",
+            "query": "query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) { streamPlaybackAccessToken(channelName: $login, params: {platform: \"web\", playerBackend: \"mediaplayer\", playerType: $playerType}) @include(if: $isLive) { value signature __typename } videoPlaybackAccessToken(id: $vodID, params: {platform: \"web\", playerBackend: \"mediaplayer\", playerType: $playerType}) @include(if: $isVod) { value signature __typename } }",
+            "variables": vars
+        })
+        .to_string()
+    }
+}
+
+fn fetch_playback_access_token(
+    client: &HttpClient,
+    channel: &str,
+    vod_id: &str,
+    is_vod: bool,
+    stop: &AtomicBool,
+) -> Result<(String, String), String> {
+    let owned_headers = build_twitch_gql_headers();
+    let headers: Vec<(&str, &str)> = owned_headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let mut last_err = String::new();
+    // Prefer "embed" first to minimize Twitch preroll/midroll ads; try persisted query then inline fallback.
+    for player_type in ["embed", "site"] {
+        for use_persisted in [true, false] {
+            if stop.load(Ordering::Relaxed) {
+                return Err("stopped".to_string());
+            }
+            let body_str =
+                build_playback_token_gql_body(channel, vod_id, is_vod, player_type, use_persisted);
+            match client.post_json("https://gql.twitch.tv/gql", &headers, &body_str, stop) {
+                Ok((200, text)) => match parse_playback_token_response(&text, is_vod) {
+                    Ok(pair) => return Ok(pair),
+                    Err(e) => {
+                        last_err = e;
+                    }
+                },
+                Ok((code, _)) => {
+                    last_err = if is_vod {
+                        format!("GQL VOD HTTP {code}")
+                    } else {
+                        format!("GQL HTTP {code}")
+                    };
+                    break;
+                }
+                Err(e) => {
+                    last_err = e;
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 fn fetch_twitch_vod_token(
     client: &HttpClient,
     vod_id: &str,
     stop: &AtomicBool,
 ) -> Result<(String, String), String> {
-    let mut last_err = String::new();
-    for player_type in ["embed", "site"] {
-        if stop.load(Ordering::Relaxed) {
-            return Err("stopped".to_string());
-        }
-        let body = serde_json::json!({
-            "operationName": "PlaybackAccessToken_Template",
-            "query": "query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) { streamPlaybackAccessToken(channelName: $login, params: {platform: \"web\", playerBackend: \"mediaplayer\", playerType: $playerType}) @include(if: $isLive) { value signature __typename } videoPlaybackAccessToken(id: $vodID, params: {platform: \"web\", playerBackend: \"mediaplayer\", playerType: $playerType}) @include(if: $isVod) { value signature __typename } }",
-            "variables": {
-                "isLive": false,
-                "login": "",
-                "isVod": true,
-                "vodID": vod_id,
-                "playerType": player_type
-            }
-        });
-        let body_str = body.to_string();
-        let headers = [
-            ("Client-ID", TWITCH_CLIENT_ID),
-            ("Content-Type", "application/json"),
-            ("Accept", "*/*"),
-        ];
-        match client.post_json("https://gql.twitch.tv/gql", &headers, &body_str, stop) {
-            Ok((200, text)) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    let tok = &v["data"]["videoPlaybackAccessToken"];
-                    if let (Some(val), Some(sig)) = (tok["value"].as_str(), tok["signature"].as_str())
-                    {
-                        return Ok((val.to_string(), sig.to_string()));
-                    }
-                }
-                last_err = "Invalid GQL VOD token response".to_string();
-            }
-            Ok((code, _)) => last_err = format!("GQL VOD HTTP {code}"),
-            Err(e) => last_err = e,
-        }
-    }
-    Err(last_err)
+    fetch_playback_access_token(client, "", vod_id, true, stop)
 }
 
 fn fetch_vod_usher_variants(
@@ -1428,44 +1742,7 @@ fn fetch_twitch_token(
     channel: &str,
     stop: &AtomicBool,
 ) -> Result<(String, String), String> {
-    let mut last_err = String::new();
-    // Prefer "embed" first to minimize Twitch preroll/midroll ads
-    for player_type in ["embed", "site"] {
-        if stop.load(Ordering::Relaxed) {
-            return Err("stopped".to_string());
-        }
-        let body = serde_json::json!({
-            "operationName": "PlaybackAccessToken_Template",
-            "query": "query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) { streamPlaybackAccessToken(channelName: $login, params: {platform: \"web\", playerBackend: \"mediaplayer\", playerType: $playerType}) @include(if: $isLive) { value signature __typename } videoPlaybackAccessToken(id: $vodID, params: {platform: \"web\", playerBackend: \"mediaplayer\", playerType: $playerType}) @include(if: $isVod) { value signature __typename } }",
-            "variables": {
-                "isLive": true,
-                "login": channel,
-                "isVod": false,
-                "vodID": "",
-                "playerType": player_type
-            }
-        });
-        let body_str = body.to_string();
-        let headers = [
-            ("Client-ID", TWITCH_CLIENT_ID),
-            ("Content-Type", "application/json"),
-            ("Accept", "*/*"),
-        ];
-        match client.post_json("https://gql.twitch.tv/gql", &headers, &body_str, stop) {
-            Ok((200, text)) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    let tok = &v["data"]["streamPlaybackAccessToken"];
-                    if let (Some(val), Some(sig)) = (tok["value"].as_str(), tok["signature"].as_str()) {
-                        return Ok((val.to_string(), sig.to_string()));
-                    }
-                }
-                last_err = "Invalid GQL token response".to_string();
-            }
-            Ok((code, _)) => last_err = format!("GQL HTTP {code}"),
-            Err(e) => last_err = e,
-        }
-    }
-    Err(last_err)
+    fetch_playback_access_token(client, channel, "", false, stop)
 }
 
 fn fetch_usher_variants(
@@ -1664,6 +1941,43 @@ fn resolve_with_precomputed(origin: &str, dir_prefix: &str, rel: &str) -> String
     s
 }
 
+fn extinf_title_is_ad(line: &str) -> bool {
+    let Some((_, title)) = line.split_once(',') else {
+        return false;
+    };
+    let lower = title.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "live" {
+        return false;
+    }
+    lower.contains("amazon") || lower.contains("stitched-ad") || lower.contains("twitch-ad")
+}
+
+/// Parses an `#EXT-X-DATERANGE` tag and returns `Some((start_ms, end_ms))` if it marks an ad break.
+fn parse_ad_daterange_window(line: &str) -> Option<(u64, u64)> {
+    let class = parse_attr(line, "CLASS").unwrap_or("");
+    let id = parse_attr(line, "ID").unwrap_or("");
+    let has_scte_out = parse_attr(line, "SCTE35-OUT").is_some();
+    let has_twitch_ad_attr = line.contains("X-TV-TWITCH-AD-");
+    let is_ad_range = class.eq_ignore_ascii_case("twitch-stitched-ad")
+        || class.to_ascii_lowercase().contains("stitched-ad")
+        || id.to_ascii_lowercase().contains("stitched-ad")
+        || id.to_ascii_lowercase().contains("twitch-ad")
+        || has_scte_out
+        || has_twitch_ad_attr;
+    if !is_ad_range {
+        return None;
+    }
+    let start_str = parse_attr(line, "START-DATE")?;
+    let start_ms = parse_iso8601_utc_ms(start_str)?;
+    let dur_ms = parse_attr(line, "DURATION")
+        .or_else(|| parse_attr(line, "PLANNED-DURATION"))
+        .and_then(|d| d.parse::<f64>().ok())
+        .filter(|&d| d.is_finite() && d > 0.0)
+        .map(|d| (d * 1000.0).round() as u64)
+        .unwrap_or(30_000);
+    Some((start_ms, start_ms.saturating_add(dur_ms)))
+}
+
 fn parse_media_playlist(text: &str, base_url: &str) -> ParsedMediaPlaylist {
     // Precompute origin & directory prefix once per playlist instead of re-parsing base_url per segment
     let (origin, dir_prefix) = if let Some(scheme_end) = base_url.find("://") {
@@ -1687,11 +2001,15 @@ fn parse_media_playlist(text: &str, base_url: &str) -> ParsedMediaPlaylist {
     let mut media_sequence: Option<u64> = None;
     let mut init_map_url = None;
     let mut segments: Vec<PlaylistSegment> = Vec::with_capacity(12);
+    let mut seg_pdt_ms: Vec<Option<u64>> = Vec::with_capacity(12);
+    let mut ad_windows: Vec<(u64, u64)> = Vec::new();
     let mut prefetch_count = 0u64;
-    let mut latest_program_epoch_ms = None;
+    let mut latest_program_epoch_ms: Option<u64> = None;
+    let mut running_pdt_ms: Option<u64> = None;
     let mut has_ad = false;
     let mut is_endlist = false;
     let mut current_seg_is_ad = false;
+    let mut last_regular_is_ad = false;
     let mut current_seg_dur_ms = 2000u64;
     let mut last_regular_dur_ms = 2000u64;
     let mut next_offset = 0u64;
@@ -1707,6 +2025,10 @@ fn parse_media_playlist(text: &str, base_url: &str) -> ParsedMediaPlaylist {
             } else {
                 resolve_with_precomputed(origin, dir_prefix, line)
             };
+            let this_pdt = running_pdt_ms;
+            if let Some(pdt) = running_pdt_ms {
+                running_pdt_ms = Some(pdt.saturating_add(current_seg_dur_ms));
+            }
             segments.push(PlaylistSegment {
                 seq: next_offset,
                 url,
@@ -1714,6 +2036,8 @@ fn parse_media_playlist(text: &str, base_url: &str) -> ParsedMediaPlaylist {
                 is_ad: current_seg_is_ad,
                 is_prefetch: false,
             });
+            seg_pdt_ms.push(this_pdt);
+            last_regular_is_ad = current_seg_is_ad;
             last_regular_dur_ms = current_seg_dur_ms;
             next_offset += 1;
             current_seg_is_ad = false;
@@ -1724,7 +2048,7 @@ fn parse_media_playlist(text: &str, base_url: &str) -> ParsedMediaPlaylist {
             media_sequence = seq_str.trim().parse::<u64>().ok();
         } else if line.starts_with("#EXTINF:") {
             current_seg_dur_ms = parse_extinf_ms(line);
-            current_seg_is_ad = line.contains("Amazon") || line.contains("stitched-ad");
+            current_seg_is_ad = extinf_title_is_ad(line);
             if current_seg_is_ad {
                 has_ad = true;
             }
@@ -1736,22 +2060,34 @@ fn parse_media_playlist(text: &str, base_url: &str) -> ParsedMediaPlaylist {
                 } else {
                     resolve_with_precomputed(origin, dir_prefix, u)
                 };
+                let this_pdt = running_pdt_ms;
+                if let Some(pdt) = running_pdt_ms {
+                    running_pdt_ms = Some(pdt.saturating_add(last_regular_dur_ms));
+                }
                 segments.push(PlaylistSegment {
                     seq: next_offset,
                     url,
                     duration_ms: last_regular_dur_ms,
-                    is_ad: false,
+                    is_ad: last_regular_is_ad,
                     is_prefetch: true,
                 });
+                seg_pdt_ms.push(this_pdt);
                 next_offset += 1;
                 prefetch_count += 1;
             }
         } else if let Some(ts) = line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
             if let Some(ms) = parse_iso8601_utc_ms(ts.trim()) {
                 latest_program_epoch_ms = Some(ms);
+                running_pdt_ms = Some(ms);
             }
         } else if line.starts_with("#EXT-X-DATERANGE:") {
-            if line.contains("twitch-stitched-ad") || line.contains("stitched-ad") {
+            if let Some(win) = parse_ad_daterange_window(line) {
+                has_ad = true;
+                ad_windows.push(win);
+            } else if parse_attr(line, "CLASS")
+                .map(|c| c.to_ascii_lowercase().contains("stitched-ad"))
+                .unwrap_or(false)
+            {
                 has_ad = true;
             }
         } else if line.starts_with("#EXT-X-MAP:") {
@@ -1760,6 +2096,27 @@ fn parse_media_playlist(text: &str, base_url: &str) -> ParsedMediaPlaylist {
             }
         } else if line == "#EXT-X-ENDLIST" || line.starts_with("#EXT-X-ENDLIST") {
             is_endlist = true;
+        }
+    }
+
+    // Correlate parsed #EXT-X-DATERANGE ad windows against per-segment program timestamps
+    if !ad_windows.is_empty() {
+        let mut last_reg_was_ad = false;
+        for (seg, pdt_opt) in segments.iter_mut().zip(seg_pdt_ms.iter()) {
+            if let Some(pdt) = *pdt_opt {
+                if ad_windows
+                    .iter()
+                    .any(|&(start, end)| pdt >= start && pdt < end)
+                {
+                    seg.is_ad = true;
+                    has_ad = true;
+                }
+            } else if seg.is_prefetch && last_reg_was_ad {
+                seg.is_ad = true;
+            }
+            if !seg.is_prefetch {
+                last_reg_was_ad = seg.is_ad;
+            }
         }
     }
 
@@ -2410,7 +2767,7 @@ fn run_twitch_ll_hls(
         let mut last_seq: Option<u64> = None;
         let mut seen_urls: VecDeque<String> = VecDeque::with_capacity(64);
         let mut sent_init = false;
-        let mut saw_ad_gap = false;
+        let mut saw_ad_gap = any_dvr_bytes; // Trigger clean in-place live-pipe resync after playlist rotation/reconnect!
         let mut consecutive_errors = 0u32;
         let mut last_data_at = Instant::now();
         let mut got_session_bytes = false;
@@ -2521,13 +2878,12 @@ fn run_twitch_ll_hls(
                     }
 
                     // If we skipped an ad break or dropped a segment while at live edge,
-                    // trigger a clean live-edge resync so decoders reset A/V clocks cleanly.
-                    // When timeshifted in DVR, keep recording post-ad segments without aborting playback.
+                    // trigger an in-place live-pipe reset (preserving this HLS session,
+                    // GQL/Usher auth, and the Live DVR ring buffer) instead of a full reconnect.
                     if skipped_gap && !to_fetch.is_empty() && any_dvr_bytes {
                         if !hub.is_behind_live() {
                             if let Some(lp) = hub.current_live_sink() {
                                 lp.needs_resync.store(true, Ordering::SeqCst);
-                                return Ok(());
                             }
                         }
                         saw_ad_gap = false;
@@ -2598,7 +2954,6 @@ fn run_twitch_ll_hls(
                                 if got_bytes && !hub.is_behind_live() {
                                     if let Some(lp) = hub.current_live_sink() {
                                         lp.needs_resync.store(true, Ordering::SeqCst);
-                                        return Ok(());
                                     }
                                 }
                                 break;
@@ -2736,6 +3091,7 @@ fn run_streamlink_fallback(
     quality: &str,
     pipe: &Arc<StreamPipe>,
     stop: &Arc<AtomicBool>,
+    cancel: &Arc<CancelToken>,
 ) -> Result<(), String> {
     let exe = find_streamlink().ok_or_else(|| {
         pipe.set_status("Streamlink not found");
@@ -2773,6 +3129,9 @@ fn run_streamlink_fallback(
         .map_err(|e| format!("Failed to launch streamlink: {e}"))?;
 
     let mut stdout = child.stdout.take().ok_or("No stdout")?;
+    let _job_guard = ChildJobGuard::assign(&child);
+    let _child_cancel = cancel.register_child_process(&child);
+    let mut child_guard = ChildKillOnDrop::new(child);
     let mut buf = [0u8; 32 * 1024];
     let mut live_marked = false;
     let active_status = if pipe.is_vod.load(Ordering::Relaxed) {
@@ -2782,8 +3141,8 @@ fn run_streamlink_fallback(
     };
 
     loop {
-        if stop.load(Ordering::Relaxed) || pipe.is_closed() {
-            let _ = child.kill();
+        if stop.load(Ordering::Relaxed) || cancel.is_cancelled() || pipe.is_closed() {
+            child_guard.kill_and_wait();
             break;
         }
         match stdout.read(&mut buf) {
@@ -2794,14 +3153,17 @@ fn run_streamlink_fallback(
                     live_marked = true;
                 }
                 if !pipe.push(&buf[..n]) {
-                    let _ = child.kill();
+                    child_guard.kill_and_wait();
                     break;
                 }
             }
-            Err(_) => break,
+            Err(_) => {
+                child_guard.kill_and_wait();
+                break;
+            }
         }
     }
-    let _ = child.wait();
+    child_guard.kill_and_wait();
     Ok(())
 }
 
@@ -3185,4 +3547,5 @@ ad101.ts
         hub.shutdown();
         assert!(!hub.timeline(0).is_seekable);
     }
+
 }

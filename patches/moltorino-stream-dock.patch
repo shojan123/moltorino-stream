@@ -106,7 +106,7 @@ index 72cf360..635fc94 100644
      ~Image();
  
 diff --git a/src/providers/twitch/TwitchIrcServer.cpp b/src/providers/twitch/TwitchIrcServer.cpp
-index 0f3355a..aaf6c22 100644
+index 0f3355a..cb8fa94 100644
 --- a/src/providers/twitch/TwitchIrcServer.cpp
 +++ b/src/providers/twitch/TwitchIrcServer.cpp
 @@ -9,6 +9,7 @@
@@ -117,7 +117,15 @@ index 0f3355a..aaf6c22 100644
  #include "providers/bttv/BttvEmotes.hpp"
  #include "providers/bttv/BttvLiveUpdates.hpp"
  #include "providers/bttv/liveupdates/BttvLiveUpdateMessages.hpp"
-@@ -223,6 +224,7 @@ TwitchIrcServer::TwitchIrcServer()
+@@ -39,6 +40,7 @@
+ #include <pajlada/signals/signalholder.hpp>
+ #include <QCoreApplication>
+ #include <QMetaEnum>
++#include <QPointer>
+ #include <QRandomGenerator>
+ #include <QSet>
+ #include <QTimer>
+@@ -223,6 +225,7 @@ TwitchIrcServer::TwitchIrcServer()
      : whispersChannel(new Channel("/whispers", Channel::Type::TwitchWhispers))
      , mentionsChannel(new Channel("/mentions", Channel::Type::TwitchMentions))
      , liveChannel(new Channel("/live", Channel::Type::TwitchLive))
@@ -125,15 +133,46 @@ index 0f3355a..aaf6c22 100644
      , automodChannel(new Channel("/automod", Channel::Type::TwitchAutomod))
      , watchingChannel(Channel::getEmpty(), Channel::Type::TwitchWatching)
      , readConnectionMode_(getSettings()->twitchReadConnectionMode.getEnum())
-@@ -351,9 +353,22 @@ void TwitchIrcServer::initialize()
-                                                ConnectionType::Write);
-                     this->refreshModeratedChannels();
-                 }
-+                if (this->liveFollowingActive_)
-+                {
-+                    this->refreshLiveFollowing(true);
-+                }
-             });
+@@ -337,23 +340,39 @@ void TwitchIrcServer::initialize()
+         getApp()->getAccounts()->twitch.currentUserChanged, [this]() {
+             this->moderatedChannels_.clear();
+             this->moderatedChannelsToken_ = CancellationToken{};
++            this->liveFollowingToken_ = CancellationToken{};
+             this->clearAnonymousFallbacks();
+-            postToThread([this] {
+-                if (this->readConnectionMode_ ==
+-                    TwitchReadConnectionMode::Authenticated)
+-                {
+-                    this->connect();
+-                }
+-                else
+-                {
+-                    this->writeConnection_->close();
+-                    this->initializeConnection(this->writeConnection_.get(),
+-                                               ConnectionType::Write);
+-                    this->refreshModeratedChannels();
+-                }
+-            });
++            postToThread(
++                [this] {
++                    if (this->readConnectionMode_ ==
++                        TwitchReadConnectionMode::Authenticated)
++                    {
++                        this->connect();
++                    }
++                    else
++                    {
++                        this->writeConnection_->close();
++                        this->initializeConnection(this->writeConnection_.get(),
++                                                   ConnectionType::Write);
++                        this->refreshModeratedChannels();
++                    }
++                    if (this->liveFollowingActive_)
++                    {
++                        this->refreshLiveFollowing(true);
++                    }
++                },
++                this);
          });
  
 +    this->liveFollowingTimer_.setInterval(std::chrono::seconds(60));
@@ -148,7 +187,17 @@ index 0f3355a..aaf6c22 100644
      this->signalHolder.managedConnect(
          getApp()->getTwitchPubSub()->pointReward.redeemed, [this](auto &data) {
              QString channelId = data.value("channel_id").toString();
-@@ -1297,6 +1312,22 @@ std::shared_ptr<Channel> TwitchIrcServer::getCustomChannel(
+@@ -489,6 +508,9 @@ void TwitchIrcServer::initialize()
+ void TwitchIrcServer::aboutToQuit()
+ {
+     this->signalHolder.clear();
++    this->liveFollowingTimer_.stop();
++    this->liveFollowingToken_ = CancellationToken{};
++    this->moderatedChannelsToken_ = CancellationToken{};
+ 
+     this->clearJoinAttempts(false);
+     this->clearJoinAttempts(true);
+@@ -1297,6 +1319,24 @@ std::shared_ptr<Channel> TwitchIrcServer::getCustomChannel(
          return this->liveChannel;
      }
  
@@ -157,13 +206,15 @@ index 0f3355a..aaf6c22 100644
 +        if (!this->liveFollowingActive_)
 +        {
 +            this->liveFollowingActive_ = true;
-+            postToThread([this] {
-+                if (!this->liveFollowingTimer_.isActive())
-+                {
-+                    this->liveFollowingTimer_.start();
-+                }
-+                this->refreshLiveFollowing(true);
-+            });
++            postToThread(
++                [this] {
++                    if (!this->liveFollowingTimer_.isActive())
++                    {
++                        this->liveFollowingTimer_.start();
++                    }
++                    this->refreshLiveFollowing(true);
++                },
++                this);
 +        }
 +        return this->liveFollowingChannel;
 +    }
@@ -171,7 +222,7 @@ index 0f3355a..aaf6c22 100644
      if (channelName == "/automod")
      {
          return this->automodChannel;
-@@ -1420,9 +1451,154 @@ void TwitchIrcServer::forEachChannelAndSpecialChannels(
+@@ -1420,9 +1460,195 @@ void TwitchIrcServer::forEachChannelAndSpecialChannels(
      func(this->whispersChannel);
      func(this->mentionsChannel);
      func(this->liveChannel);
@@ -182,6 +233,9 @@ index 0f3355a..aaf6c22 100644
 +void TwitchIrcServer::refreshLiveFollowing(bool force)
 +{
 +    assertInGuiThread();
++
++    // Cancel any in-flight /livern pagination request before starting a new one.
++    this->liveFollowingToken_ = CancellationToken{};
 +
 +    auto currentAccount = getApp()->getAccounts()->twitch.getCurrent();
 +    if (!currentAccount || currentAccount->isAnon() ||
@@ -198,139 +252,185 @@ index 0f3355a..aaf6c22 100644
 +        return;
 +    }
 +
++    const QString expectedUserId = currentAccount->getUserId();
++    QPointer<TwitchIrcServer> self(this);
++    CancellationToken token{false};
++    this->liveFollowingToken_ = token;
++
 +    getHelix()->fetchFollowedStreams(
-+        currentAccount->getUserId(),
-+        [this, force](const std::vector<HelixStream> &streams) {
-+            postToThread([this, force, streams] {
-+                if (isAppAboutToQuit())
-+                {
-+                    return;
-+                }
-+
-+                QString key;
-+                key.reserve(static_cast<qsizetype>(streams.size()) * 48);
-+                for (const auto &s : streams)
-+                {
-+                    key.append(s.userId);
-+                    key.append(u'|');
-+                    key.append(s.gameName);
-+                    key.append(u'|');
-+                    key.append(s.title);
-+                    key.append(u'\n');
-+                }
-+                if (!force && key == this->lastLiveFollowingKey_)
-+                {
-+                    return;
-+                }
-+                this->lastLiveFollowingKey_ = key;
-+
-+                this->liveFollowingChannel->clearMessages();
-+                if (streams.empty())
-+                {
-+                    this->liveFollowingChannel->addSystemMessage(QStringLiteral(
-+                        "No followed channels are live right now."));
-+                    return;
-+                }
-+
-+                this->liveFollowingChannel->addSystemMessage(
-+                    QStringLiteral("Followed channels live right now (%1):")
-+                        .arg(streams.size()));
-+
-+                const auto nameMode =
-+                    getSettings()->usernameDisplayMode.getEnum();
-+                const bool showTitle =
-+                    getSettings()->showTitleInLiveMessage.getValue();
-+
-+                for (const auto &s : streams)
-+                {
-+                    HelixMinimalUser u;
-+                    u.id = s.userId;
-+                    u.login = s.userLogin;
-+                    u.displayName = s.userName;
-+                    const auto channelName = u.formatted(nameMode);
-+
-+                    MessageBuilder builder;
-+                    builder.emplace<TimestampElement>();
-+                    builder.emplace<MentionElement>(
-+                        channelName, s.userLogin, MessageColor::Text,
-+                        MessageColor::Text, MessageElementFlag::Username);
-+
-+                    const QString viewers =
-+                        s.viewerCount >= 1000
-+                            ? QStringLiteral("%1k").arg(
-+                                  static_cast<double>(s.viewerCount) / 1000.0,
-+                                  0, 'f', 1)
-+                            : QString::number(s.viewerCount);
-+
-+                    QString meta;
-+                    if (!s.gameName.isEmpty())
++        expectedUserId,
++        [self, expectedUserId, force](const std::vector<HelixStream> &streams) {
++            if (!self)
++            {
++                return;
++            }
++            postToThread(
++                [self, expectedUserId, force, streams] {
++                    if (!self || isAppAboutToQuit())
 +                    {
-+                        meta = QStringLiteral("is live (%1, %2)")
-+                                   .arg(s.gameName, viewers);
++                        return;
 +                    }
-+                    else
++                    auto active = getApp()->getAccounts()->twitch.getCurrent();
++                    if (!active || active->getUserId() != expectedUserId)
 +                    {
-+                        meta = QStringLiteral("is live (%1)").arg(viewers);
++                        return;
 +                    }
 +
-+                    QString plainText;
-+                    if (showTitle && !s.title.isEmpty())
++                    QString key;
++                    key.reserve(static_cast<qsizetype>(streams.size()) * 48);
++                    for (const auto &s : streams)
 +                    {
-+                        builder.emplace<TextElement>(
-+                            meta + QStringLiteral(":"),
-+                            MessageElementFlag::Text, MessageColor::Text);
-+                        builder.emplace<TextElement>(
-+                            s.title, MessageElementFlag::Text,
-+                            MessageColor::Text);
-+                        plainText = QStringLiteral("%1 %2: %3")
-+                                        .arg(channelName, meta, s.title);
++                        key.append(s.userId);
++                        key.append(u'|');
++                        key.append(s.gameName);
++                        key.append(u'|');
++                        key.append(s.title);
++                        key.append(u'\n');
 +                    }
-+                    else
++                    if (!force && key == self->lastLiveFollowingKey_)
 +                    {
-+                        builder.emplace<TextElement>(
-+                            meta, MessageElementFlag::Text, MessageColor::Text);
-+                        plainText =
-+                            QStringLiteral("%1 %2").arg(channelName, meta);
++                        return;
++                    }
++                    self->lastLiveFollowingKey_ = key;
++
++                    self->liveFollowingChannel->clearMessages();
++                    if (streams.empty())
++                    {
++                        self->liveFollowingChannel->addSystemMessage(
++                            QStringLiteral(
++                                "No followed channels are live right now."));
++                        return;
 +                    }
 +
-+                    builder.message().messageText = plainText;
-+                    builder.message().searchText = plainText;
-+                    builder.message().id = s.userId;
-+                    builder.message().flags.set(MessageFlag::System);
-+                    builder.message().flags.set(
-+                        MessageFlag::DoNotTriggerNotification);
++                    self->liveFollowingChannel->addSystemMessage(
++                        QStringLiteral("Followed channels live right now (%1):")
++                            .arg(streams.size()));
 +
-+                    this->liveFollowingChannel->addMessage(
-+                        builder.release(), MessageContext::Original);
-+                }
-+            });
++                    const auto nameMode =
++                        getSettings()->usernameDisplayMode.getEnum();
++                    const bool showTitle =
++                        getSettings()->showTitleInLiveMessage.getValue();
++
++                    for (const auto &s : streams)
++                    {
++                        HelixMinimalUser u;
++                        u.id = s.userId;
++                        u.login = s.userLogin;
++                        u.displayName = s.userName;
++                        const auto channelName = u.formatted(nameMode);
++
++                        MessageBuilder builder;
++                        builder.emplace<TimestampElement>();
++                        builder.emplace<MentionElement>(
++                            channelName, s.userLogin, MessageColor::Text,
++                            MessageColor::Text, MessageElementFlag::Username);
++
++                        const QString viewers =
++                            s.viewerCount >= 1000
++                                ? QStringLiteral("%1k").arg(
++                                      static_cast<double>(s.viewerCount) /
++                                          1000.0,
++                                      0, 'f', 1)
++                                : QString::number(s.viewerCount);
++
++                        QString meta;
++                        if (!s.gameName.isEmpty())
++                        {
++                            meta = QStringLiteral("is live (%1, %2)")
++                                       .arg(s.gameName, viewers);
++                        }
++                        else
++                        {
++                            meta = QStringLiteral("is live (%1)").arg(viewers);
++                        }
++
++                        QString plainText;
++                        if (showTitle && !s.title.isEmpty())
++                        {
++                            builder.emplace<TextElement>(
++                                meta + QStringLiteral(":"),
++                                MessageElementFlag::Text, MessageColor::Text);
++                            builder.emplace<TextElement>(
++                                s.title, MessageElementFlag::Text,
++                                MessageColor::Text);
++                            plainText = QStringLiteral("%1 %2: %3")
++                                            .arg(channelName, meta, s.title);
++                        }
++                        else
++                        {
++                            builder.emplace<TextElement>(
++                                meta, MessageElementFlag::Text,
++                                MessageColor::Text);
++                            plainText =
++                                QStringLiteral("%1 %2").arg(channelName, meta);
++                        }
++
++                        builder.message().messageText = plainText;
++                        builder.message().searchText = plainText;
++                        builder.message().id = s.userId;
++                        builder.message().flags.set(MessageFlag::System);
++                        builder.message().flags.set(
++                            MessageFlag::DoNotTriggerNotification);
++
++                        self->liveFollowingChannel->addMessage(
++                            builder.release(), MessageContext::Original);
++                    }
++                },
++                self.data());
 +        },
-+        [this] {
-+            postToThread([this] {
-+                if (isAppAboutToQuit() || !this->lastLiveFollowingKey_.isEmpty())
-+                {
-+                    return;
-+                }
-+                // Retry once after 3s in case Helix OAuth finished initializing right after startup
-+                QTimer::singleShot(3000, this, [this] {
-+                    if (!isAppAboutToQuit() && this->liveFollowingActive_ &&
-+                        this->lastLiveFollowingKey_.isEmpty())
++        [self, expectedUserId] {
++            if (!self)
++            {
++                return;
++            }
++            postToThread(
++                [self, expectedUserId] {
++                    if (!self || isAppAboutToQuit() ||
++                        !self->lastLiveFollowingKey_.isEmpty())
 +                    {
-+                        this->refreshLiveFollowing(true);
++                        return;
 +                    }
-+                });
-+            });
-+        });
++                    auto active = getApp()->getAccounts()->twitch.getCurrent();
++                    if (!active || active->getUserId() != expectedUserId)
++                    {
++                        return;
++                    }
++                    // Retry once after 3s in case Helix OAuth finished initializing right after startup
++                    QTimer::singleShot(3000, self.data(), [self, expectedUserId] {
++                        if (!self || isAppAboutToQuit() ||
++                            !self->liveFollowingActive_ ||
++                            !self->lastLiveFollowingKey_.isEmpty())
++                        {
++                            return;
++                        }
++                        auto cur = getApp()->getAccounts()->twitch.getCurrent();
++                        if (cur && cur->getUserId() == expectedUserId)
++                        {
++                            self->refreshLiveFollowing(true);
++                        }
++                    });
++                },
++                self.data());
++        },
++        std::move(token));
 +}
 +
  std::shared_ptr<Channel> TwitchIrcServer::getChannelOrEmptyByID(
      const QString &channelId)
  {
 diff --git a/src/providers/twitch/TwitchIrcServer.hpp b/src/providers/twitch/TwitchIrcServer.hpp
-index 9843877..a7362fe 100644
+index 9843877..87a6339 100644
 --- a/src/providers/twitch/TwitchIrcServer.hpp
 +++ b/src/providers/twitch/TwitchIrcServer.hpp
-@@ -170,6 +170,7 @@ private:
+@@ -115,6 +115,7 @@ public:
+     void initialize();
+ 
+     void aboutToQuit();
++    void refreshLiveFollowing(bool force = false);
+ 
+     void forEachChannelAndSpecialChannels(
+         std::function<void(ChannelPtr)> func) override;
+@@ -170,6 +171,7 @@ private:
      const ChannelPtr whispersChannel;
      const ChannelPtr mentionsChannel;
      const ChannelPtr liveChannel;
@@ -338,15 +438,15 @@ index 9843877..a7362fe 100644
      const ChannelPtr automodChannel;
      IndirectChannel watchingChannel;
  
-@@ -222,6 +223,7 @@ private:
-     void configureAnonymousConnection(IrcConnection *connection);
-     RatelimitBucket *joinBucket(bool anonymous, const QString &name);
-     void refreshModeratedChannels();
-+    void refreshLiveFollowing(bool force = false);
+@@ -258,6 +260,7 @@ private:
+     QSet<IrcConnection *> startedAnonymousReadConnections_;
+     QSet</* login */ QString> moderatedChannels_;
+     ScopedCancellationToken moderatedChannelsToken_;
++    ScopedCancellationToken liveFollowingToken_;
  
-     void onMessageSendRequested(const std::shared_ptr<TwitchChannel> &channel,
-                                 const QString &message, bool &sent);
-@@ -267,6 +269,9 @@ private:
+     QObjectPtr<RatelimitBucket> joinBucket_;
+     QHash<QString, PendingJoin> joinAttempts_;
+@@ -267,6 +270,9 @@ private:
      QTimer anonymousJoinRetryTimer_;
  
      QTimer reconnectTimer_;
@@ -357,24 +457,29 @@ index 9843877..a7362fe 100644
  
      std::mutex connectionMutex_;
 diff --git a/src/providers/twitch/api/Helix.cpp b/src/providers/twitch/api/Helix.cpp
-index b9d4d4c..494acea 100644
+index b9d4d4c..2be7926 100644
 --- a/src/providers/twitch/api/Helix.cpp
 +++ b/src/providers/twitch/api/Helix.cpp
-@@ -3401,6 +3401,73 @@ void Helix::getFollowedChannel(
+@@ -3401,6 +3401,86 @@ void Helix::getFollowedChannel(
          .execute();
  }
  
 +void Helix::fetchFollowedStreams(
 +    QString userId, ResultCallback<std::vector<HelixStream>> successCallback,
-+    HelixFailureCallback failureCallback)
++    HelixFailureCallback failureCallback, CancellationToken &&token)
 +{
 +    auto acc = std::make_shared<std::vector<HelixStream>>();
++    auto sharedToken = std::make_shared<CancellationToken>(std::move(token));
 +    auto fetchPage = std::make_shared<std::function<void(QString, int)>>();
 +    std::weak_ptr<std::function<void(QString, int)>> weakFetch = fetchPage;
-+    *fetchPage = [this, userId = std::move(userId), acc,
++    *fetchPage = [this, userId = std::move(userId), acc, sharedToken,
 +                  successCallback = std::move(successCallback),
 +                  failureCallback = std::move(failureCallback),
 +                  weakFetch](QString cursor, int page) {
++        if (sharedToken->isCancelled())
++        {
++            return;
++        }
 +        QUrlQuery urlQuery;
 +        urlQuery.addQueryItem("user_id", userId);
 +        urlQuery.addQueryItem("first", "100");
@@ -386,8 +491,12 @@ index b9d4d4c..494acea 100644
 +        // Hold fetchPage alive ONLY for the duration of this active HTTP request (breaks self-cycle!)
 +        auto keepAlive = weakFetch.lock();
 +        this->makeGet("streams/followed", urlQuery)
-+            .onSuccess([acc, successCallback, failureCallback, keepAlive,
-+                        page](auto result) {
++            .onSuccess([acc, sharedToken, successCallback, failureCallback,
++                        keepAlive, page](auto result) {
++                if (sharedToken->isCancelled())
++                {
++                    return;
++                }
 +                auto root = result.parseJson();
 +                auto data = root.value("data");
 +                if (!data.isArray())
@@ -419,7 +528,11 @@ index b9d4d4c..494acea 100644
 +                    successCallback(*acc);
 +                }
 +            })
-+            .onError([failureCallback](auto) {
++            .onError([sharedToken, failureCallback](auto) {
++                if (sharedToken->isCancelled())
++                {
++                    return;
++                }
 +                if (failureCallback)
 +                {
 +                    failureCallback();
@@ -435,20 +548,38 @@ index b9d4d4c..494acea 100644
                         QStringList choices, const std::chrono::seconds duration,
                         const int pointsPerVote,
 diff --git a/src/providers/twitch/api/Helix.hpp b/src/providers/twitch/api/Helix.hpp
-index 793e575..f4b2b8d 100644
+index 793e575..b9405e0 100644
 --- a/src/providers/twitch/api/Helix.hpp
 +++ b/src/providers/twitch/api/Helix.hpp
-@@ -1050,6 +1050,18 @@ public:
+@@ -9,6 +9,7 @@
+ #include "providers/twitch/api/HelixEnums.hpp"
+ #include "providers/twitch/eventsub/SubscriptionRequest.hpp"
+ #include "providers/twitch/TwitchEmotes.hpp"
++#include "util/CancellationToken.hpp"
+ #include "util/Helpers.hpp"
+ #include "util/QStringHash.hpp"
+ 
+@@ -33,8 +34,6 @@ using HelixFailureCallback = std::function<void()>;
+ template <typename... T>
+ using ResultCallback = std::function<void(T...)>;
+ 
+-class CancellationToken;
+-
+ enum UsernameDisplayMode : int;
+ 
+ struct HelixMinimalUser {
+@@ -1050,6 +1049,19 @@ public:
          ResultCallback<std::optional<HelixFollowedChannel>> successCallback,
          FailureCallback<QString> failureCallback) = 0;
  
 +    virtual void fetchFollowedStreams(
 +        QString userId, ResultCallback<std::vector<HelixStream>> successCallback,
-+        HelixFailureCallback failureCallback)
++        HelixFailureCallback failureCallback,
++        CancellationToken &&token = CancellationToken{false})
 +    {
 +        (void)userId;
 +        (void)successCallback;
-+        if (failureCallback)
++        if (!token.isCancelled() && failureCallback)
 +        {
 +            failureCallback();
 +        }
@@ -457,22 +588,23 @@ index 793e575..f4b2b8d 100644
      virtual void createPoll(QString broadcasterID, QString title,
                              QStringList choices, std::chrono::seconds duration,
                              int pointsPerVote, ResultCallback<> successCallback,
-@@ -1413,6 +1425,10 @@ public:
+@@ -1413,6 +1425,11 @@ public:
          ResultCallback<std::optional<HelixFollowedChannel>> successCallback,
          FailureCallback<QString> failureCallback) final;
  
 +    void fetchFollowedStreams(
 +        QString userId, ResultCallback<std::vector<HelixStream>> successCallback,
-+        HelixFailureCallback failureCallback) final;
++        HelixFailureCallback failureCallback,
++        CancellationToken &&token = CancellationToken{false}) final;
 +
      void createPoll(QString broadcasterID, QString title, QStringList choices,
                      std::chrono::seconds duration, int pointsPerVote,
                      ResultCallback<> successCallback,
 diff --git a/src/singletons/Settings.hpp b/src/singletons/Settings.hpp
-index 97944dc..82264a2 100644
+index 97944dc..fafabd9 100644
 --- a/src/singletons/Settings.hpp
 +++ b/src/singletons/Settings.hpp
-@@ -1493,6 +1493,38 @@ public:
+@@ -1493,6 +1493,36 @@ public:
      BoolSetting continuousSplitBackground = {
          "/moltorino/appearance/continuousSplitBackground", false};
  
@@ -489,8 +621,6 @@ index 97944dc..82264a2 100644
 +        "/moltorino/streamDock/width", 640};
 +    IntSetting moltorinoStreamDockHeight = {
 +        "/moltorino/streamDock/height", 390};
-+    BoolSetting moltorinoStreamDockMatchHeight = {
-+        "/moltorino/streamDock/matchHeight", false};
 +    IntSetting moltorinoStreamDockVolume = {
 +        "/moltorino/streamDock/defaultVolume", 20};
 +    BoolSetting moltorinoStreamDockMuted = {
@@ -503,10 +633,10 @@ index 97944dc..82264a2 100644
 +        "/moltorino/streamDock/defaultQuality", "best"};
 +    BoolSetting moltorinoStreamDockCatchup = {
 +        "/moltorino/streamDock/lowLatencyCatchup", true};
++    BoolSetting moltorinoStreamDockHwdec = {
++        "/moltorino/streamDock/hwdec", true};
 +    IntSetting moltorinoStreamDockBackend = {
 +        "/moltorino/streamDock/backend", 0};
-+    BoolSetting moltorinoStreamDockAlwaysOnTop = {
-+        "/moltorino/streamDock/alwaysOnTop", false};
 +
      ChatterinoSetting<QStringList> disabledEmoteModifiers = {
          "/emotes/disabledModifiers", {}};
@@ -646,10 +776,10 @@ index 5653be0..fc0b890 100644
      {
 diff --git a/src/widgets/MoltoEngineApi.hpp b/src/widgets/MoltoEngineApi.hpp
 new file mode 100644
-index 0000000..16bf2c2
+index 0000000..53bacf3
 --- /dev/null
 +++ b/src/widgets/MoltoEngineApi.hpp
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,242 @@
 +// SPDX-FileCopyrightText: 2026 Contributors to Moltorino
 +// SPDX-License-Identifier: MIT
 +
@@ -702,6 +832,7 @@ index 0000000..16bf2c2
 +    using SetHwdecFn = void (*)(MoltoPlayer *p, int32_t enabled);
 +    using SetBrightnessFn = void (*)(MoltoPlayer *p, double brightness);
 +    using SetHwndFn = void (*)(MoltoPlayer *p, int64_t hwnd);
++    using GetAvSyncFn = double (*)(MoltoPlayer *p);
 +    using IsNativeFn = int32_t (*)(MoltoPlayer *p);
 +    using ReloadFn = void (*)(MoltoPlayer *p, const char *quality,
 +                              int32_t backend);
@@ -720,25 +851,47 @@ index 0000000..16bf2c2
 +        return api;
 +    }
 +
-+    bool ensureLoaded()
++    bool isLoaded() const
++    {
++        return this->loaded_;
++    }
++
++    void unload()
++    {
++        this->loaded_ = false;
++        this->init = nullptr;
++        this->trimMemory = nullptr;
++        this->create = nullptr;
++        this->destroy = nullptr;
++        this->setVolume = nullptr;
++        this->setMute = nullptr;
++        this->setPaused = nullptr;
++        this->setHwdec = nullptr;
++        this->setBrightness = nullptr;
++        this->setHwnd = nullptr;
++        this->getAvSync = nullptr;
++        this->isNative = nullptr;
++        this->reload = nullptr;
++        this->cycleQuality = nullptr;
++        this->tick = nullptr;
++        this->getTimeline = nullptr;
++        this->seek = nullptr;
++        this->seekRelative = nullptr;
++        this->seekLive = nullptr;
++        if (this->lib_.isLoaded())
++        {
++            this->lib_.unload();
++        }
++    }
++
++    bool ensureLoadedFrom(const QStringList &candidates,
++                          const QString &dllSearchDir)
 +    {
 +        if (this->loaded_)
 +        {
 +            return true;
 +        }
-+        if (this->attempted_)
-+        {
-+            return false;
-+        }
-+        this->attempted_ = true;
-+
-+        const QString appDir = QCoreApplication::applicationDirPath();
-+        const QStringList candidates = {
-+            QDir(appDir).filePath(QStringLiteral("molto_engine.dll")),
-+            QDir(appDir).filePath(
-+                QStringLiteral("support/media/molto_engine.dll")),
-+            QStringLiteral("molto_engine"),
-+        };
++        this->lastError_.clear();
 +
 +        for (const auto &path : candidates)
 +        {
@@ -752,6 +905,7 @@ index 0000000..16bf2c2
 +        if (!this->lib_.isLoaded())
 +        {
 +            this->lastError_ = this->lib_.errorString();
++            this->unload();
 +            return false;
 +        }
 +
@@ -775,6 +929,8 @@ index 0000000..16bf2c2
 +            this->lib_.resolve("molto_player_set_brightness"));
 +        this->setHwnd = reinterpret_cast<SetHwndFn>(
 +            this->lib_.resolve("molto_player_set_hwnd"));
++        this->getAvSync = reinterpret_cast<GetAvSyncFn>(
++            this->lib_.resolve("molto_player_get_avsync"));
 +        this->isNative = reinterpret_cast<IsNativeFn>(
 +            this->lib_.resolve("molto_player_is_native"));
 +        this->reload = reinterpret_cast<ReloadFn>(
@@ -797,20 +953,39 @@ index 0000000..16bf2c2
 +            !this->setHwdec || !this->reload || !this->cycleQuality ||
 +            !this->tick)
 +        {
-+            this->lastError_ = QStringLiteral("Missing symbols in molto_engine.dll");
++            this->lastError_ =
++                QStringLiteral("Missing symbols in molto_engine.dll");
++            this->unload();
 +            return false;
 +        }
 +
-+        const QByteArray dirUtf8 = appDir.toUtf8();
++        const QByteArray dirUtf8 = dllSearchDir.toUtf8();
 +        if (this->init(dirUtf8.constData()) == 0)
 +        {
 +            this->lastError_ = QStringLiteral(
 +                "Native D3D11VA stream engine could not be initialized");
++            this->unload();
 +            return false;
 +        }
 +
 +        this->loaded_ = true;
 +        return true;
++    }
++
++    bool ensureLoaded()
++    {
++        if (this->loaded_)
++        {
++            return true;
++        }
++        const QString appDir = QCoreApplication::applicationDirPath();
++        const QStringList candidates = {
++            QDir(appDir).filePath(QStringLiteral("molto_engine.dll")),
++            QDir(appDir).filePath(
++                QStringLiteral("support/media/molto_engine.dll")),
++            QStringLiteral("molto_engine"),
++        };
++        return this->ensureLoadedFrom(candidates, appDir);
 +    }
 +
 +    const QString &lastError() const
@@ -828,6 +1003,7 @@ index 0000000..16bf2c2
 +    SetHwdecFn setHwdec = nullptr;
 +    SetBrightnessFn setBrightness = nullptr;
 +    SetHwndFn setHwnd = nullptr;
++    GetAvSyncFn getAvSync = nullptr;
 +    IsNativeFn isNative = nullptr;
 +    ReloadFn reload = nullptr;
 +    CycleQualityFn cycleQuality = nullptr;
@@ -837,11 +1013,10 @@ index 0000000..16bf2c2
 +    SeekRelativeFn seekRelative = nullptr;
 +    SeekLiveFn seekLive = nullptr;
 +
-+private:
 +    MoltoEngineApi() = default;
 +
++private:
 +    QLibrary lib_;
-+    bool attempted_ = false;
 +    bool loaded_ = false;
 +    QString lastError_;
 +};
@@ -849,10 +1024,10 @@ index 0000000..16bf2c2
 +}  // namespace chatterino
 diff --git a/src/widgets/StreamDockWindow.cpp b/src/widgets/StreamDockWindow.cpp
 new file mode 100644
-index 0000000..b18363f
+index 0000000..f9e345c
 --- /dev/null
 +++ b/src/widgets/StreamDockWindow.cpp
-@@ -0,0 +1,2560 @@
+@@ -0,0 +1,2636 @@
 +// SPDX-FileCopyrightText: 2026 Contributors to Moltorino
 +// SPDX-License-Identifier: MIT
 +
@@ -1273,8 +1448,19 @@ index 0000000..b18363f
 +    {
 +        return;
 +    }
++    // Walk up parentWidget() to find the actual native ancestor matching parentHwnd
++    // so coordinate mapping stays exact even if an intermediate widget has a native HWND.
++    QWidget *nativeParent = top;
++    for (QWidget *p = this->parentWidget(); p != nullptr; p = p->parentWidget())
++    {
++        if (p->internalWinId() == reinterpret_cast<WId>(parentHwnd))
++        {
++            nativeParent = p;
++            break;
++        }
++    }
 +    const qreal dpr = this->devicePixelRatioF();
-+    const QPoint topLeft = this->mapTo(top, QPoint(0, 0));
++    const QPoint topLeft = this->mapTo(nativeParent, QPoint(0, 0));
 +    const int targetX = static_cast<int>(std::lround(topLeft.x() * dpr));
 +    const int targetY = static_cast<int>(std::lround(topLeft.y() * dpr));
 +    const int targetW = std::max(1, static_cast<int>(std::lround(this->width() * dpr)));
@@ -1330,6 +1516,10 @@ index 0000000..b18363f
 +
 +bool StreamVideoSurface::event(QEvent *event)
 +{
++    if (event->type() == QEvent::ParentAboutToChange)
++    {
++        Q_EMIT this->aboutToChangeWinId();
++    }
 +    const bool res = QWidget::event(event);
 +    switch (event->type())
 +    {
@@ -1338,6 +1528,10 @@ index 0000000..b18363f
 +            {
 +                Q_EMIT this->winIdChanged(static_cast<int64_t>(wid));
 +                this->syncNativeGeometry();
++            }
++            else
++            {
++                Q_EMIT this->winIdChanged(0);
 +            }
 +            break;
 +        case QEvent::Show:
@@ -1582,10 +1776,19 @@ index 0000000..b18363f
 +                     [this](const QPoint &globalPos) {
 +                         this->showVideoContextMenu(globalPos);
 +                     });
++    QObject::connect(this->videoSurface_,
++                     &StreamVideoSurface::aboutToChangeWinId, this,
++                     [this]() {
++                         this->detachHwnd();
++                     });
 +    QObject::connect(this->videoSurface_, &StreamVideoSurface::winIdChanged,
 +                     this, [this](int64_t newWid) {
-+                         if (this->player_ && newWid != 0 &&
-+                             newWid != this->boundHwnd_ &&
++                         if (newWid == 0)
++                         {
++                             this->detachHwnd();
++                             return;
++                         }
++                         if (this->player_ && newWid != this->boundHwnd_ &&
 +                             MoltoEngineApi::instance().setHwnd)
 +                         {
 +                             this->boundHwnd_ = newWid;
@@ -1755,9 +1958,10 @@ index 0000000..b18363f
 +    const QByteArray urlUtf8 = this->targetUrl_.toUtf8();
 +    const QByteArray qUtf8 = this->desiredQuality_.toUtf8();
 +
-+    // Always request hardware decode with automatic CPU/GDI fallback in engine
++    const int hwdecFlag =
++        getSettings()->moltorinoStreamDockHwdec.getValue() ? 1 : 0;
 +    this->player_ = api.create(wid, urlUtf8.constData(), qUtf8.constData(),
-+                               this->volume_, this->muted_ ? 1 : 0, 1,
++                               this->volume_, this->muted_ ? 1 : 0, hwdecFlag,
 +                               this->backend_);
 +    if (!this->player_)
 +    {
@@ -1774,8 +1978,18 @@ index 0000000..b18363f
 +    }
 +}
 +
++void StreamTileWidget::detachHwnd()
++{
++    this->boundHwnd_ = 0;
++    if (this->player_ && MoltoEngineApi::instance().setHwnd)
++    {
++        MoltoEngineApi::instance().setHwnd(this->player_, 0);
++    }
++}
++
 +void StreamTileWidget::stopPlayer()
 +{
++    this->boundHwnd_ = 0;
 +    if (this->player_)
 +    {
 +        MoltoEngineApi::instance().destroy(this->player_);
@@ -1809,6 +2023,14 @@ index 0000000..b18363f
 +    if (this->player_ && MoltoEngineApi::instance().setBrightness)
 +    {
 +        MoltoEngineApi::instance().setBrightness(this->player_, brightness);
++    }
++}
++
++void StreamTileWidget::setHwdec(bool enabled)
++{
++    if (this->player_ && MoltoEngineApi::instance().setHwdec)
++    {
++        MoltoEngineApi::instance().setHwdec(this->player_, enabled ? 1 : 0);
 +    }
 +}
 +
@@ -2234,6 +2456,14 @@ index 0000000..b18363f
 +        this->lastTitleText_ = newTitle;
 +        this->titleLabel_->setText(newTitle);
 +    }
++    if (api.getAvSync != nullptr)
++    {
++        const double avSyncMs = api.getAvSync(this->player_) * 1000.0;
++        this->titleLabel_->setToolTip(
++            QStringLiteral("%1 (A/V sync: %2 ms)")
++                .arg(this->lastTitleText_)
++                .arg(avSyncMs, 0, 'f', 1));
++    }
 +}
 +
 +void StreamTileWidget::applyTheme()
@@ -2655,6 +2885,18 @@ index 0000000..b18363f
 +            this->refreshSettingsButtons();
 +        });
 +        row->addWidget(this->btnCatchup_);
++
++        this->btnHwdec_ = makeBtn(QStringLiteral("HW Decode"), [this]() {
++            auto *s = getSettings();
++            const bool next = !s->moltorinoStreamDockHwdec.getValue();
++            s->moltorinoStreamDockHwdec.setValue(next);
++            for (auto *tile : this->tiles_)
++            {
++                tile->setHwdec(next);
++            }
++            this->refreshSettingsButtons();
++        });
++        row->addWidget(this->btnHwdec_);
 +        row->addStretch(1);
 +    }
 +
@@ -2734,6 +2976,7 @@ index 0000000..b18363f
 +    this->btnDefQuality_->setText(
 +        QStringLiteral("Quality: %1").arg(s->moltorinoStreamDockQuality.getValue()));
 +    this->btnCatchup_->setChecked(s->moltorinoStreamDockCatchup.getValue());
++    this->btnHwdec_->setChecked(s->moltorinoStreamDockHwdec.getValue());
 +    this->btnEngine_->setText(
 +        s->moltorinoStreamDockBackend.getValue() == 0
 +            ? QStringLiteral("Built-in")
@@ -2886,6 +3129,12 @@ index 0000000..b18363f
 +
 +void StreamDockWindow::closeAllStreams()
 +{
++    // Stop all native players BEFORE reparenting or deleting widgets so no D3D11
++    // video thread can ever present to a dying child HWND.
++    for (auto *tile : this->tiles_)
++    {
++        tile->stopPlayer();
++    }
 +    for (auto *tile : this->tiles_)
 +    {
 +        tile->setParent(this->streamContainer_);
@@ -2992,11 +3241,13 @@ index 0000000..b18363f
 +    }
 +    this->layoutDirtyWhileSettings_ = false;
 +
-+    // Detach live stream tiles back to streamContainer_ BEFORE deleting old splitters!
++    // Detach live stream tiles (and notify engine to release HWND swapchains)
++    // BEFORE reparenting and deleting old splitters!
 +    for (auto *t : this->tiles_)
 +    {
 +        if (t->parentWidget() != this->streamContainer_)
 +        {
++            t->detachHwnd();
 +            t->setParent(this->streamContainer_);
 +        }
 +    }
@@ -3415,10 +3666,10 @@ index 0000000..b18363f
 +}  // namespace chatterino
 diff --git a/src/widgets/StreamDockWindow.hpp b/src/widgets/StreamDockWindow.hpp
 new file mode 100644
-index 0000000..296354a
+index 0000000..008c460
 --- /dev/null
 +++ b/src/widgets/StreamDockWindow.hpp
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,259 @@
 +// SPDX-FileCopyrightText: 2026 Contributors to Moltorino
 +// SPDX-License-Identifier: MIT
 +
@@ -3463,6 +3714,7 @@ index 0000000..296354a
 +    void seekWheelDelta(int64_t deltaMs);
 +    void doubleClicked();
 +    void contextMenuRequested(const QPoint &globalPos);
++    void aboutToChangeWinId();
 +    void winIdChanged(int64_t newWinId);
 +
 +protected:
@@ -3493,9 +3745,11 @@ index 0000000..296354a
 +    }
 +
 +    void applyTheme();
++    void detachHwnd();
 +    void stopPlayer();
 +    void tickTelemetry(bool autoCatchup);
 +    void setBrightness(double brightness);
++    void setHwdec(bool enabled);
 +    void setBackend(int backend);
 +    void setSoloButtonVisible(bool visible, bool isSolo);
 +
@@ -3666,6 +3920,7 @@ index 0000000..296354a
 +    QPushButton *btnAutoMute_ = nullptr;
 +    QPushButton *btnDefQuality_ = nullptr;
 +    QPushButton *btnCatchup_ = nullptr;
++    QPushButton *btnHwdec_ = nullptr;
 +    QPushButton *btnEngine_ = nullptr;
 +    QPushButton *btnMiddleClick_ = nullptr;
 +    QPushButton *btnMiddleClickTab_ = nullptr;
@@ -3675,7 +3930,7 @@ index 0000000..296354a
 +
 +}  // namespace chatterino
 diff --git a/src/widgets/Window.cpp b/src/widgets/Window.cpp
-index 10bdbe8..0267b41 100644
+index 10bdbe8..9fb5cdf 100644
 --- a/src/widgets/Window.cpp
 +++ b/src/widgets/Window.cpp
 @@ -29,6 +29,7 @@
@@ -3778,7 +4033,27 @@ index 10bdbe8..0267b41 100644
  bool Window::event(QEvent *event)
  {
      switch (event->type())
-@@ -237,16 +312,330 @@ void Window::closeEvent(QCloseEvent *event)
+@@ -206,11 +281,19 @@ void Window::closeEvent(QCloseEvent *event)
+         app->getWindows()->save();
+         if (!keepRunningAfterClose)
+         {
++            if (this->streamDock_)
++            {
++                this->streamDock_->closeAllStreams();
++            }
+             app->getWindows()->closeAll();
+         }
+     }
+     else
+     {
++        if (this->streamDock_)
++        {
++            this->streamDock_->closeAllStreams();
++        }
+         if (auto *recordings = app->getChatRecordings())
+         {
+             for (int i = 0; i < this->notebook_->getPageCount(); ++i)
+@@ -237,16 +320,330 @@ void Window::closeEvent(QCloseEvent *event)
  void Window::addLayout()
  {
      auto *layout = new QVBoxLayout();
@@ -4112,7 +4387,7 @@ index 10bdbe8..0267b41 100644
  void Window::addCustomTitlebarButtons()
  {
      if (!this->hasCustomWindowFrame())
-@@ -268,6 +657,12 @@ void Window::addCustomTitlebarButtons()
+@@ -268,6 +665,12 @@ void Window::addCustomTitlebarButtons()
  
      initMoltorinoUpdateButton(*update, [] {}, this->signalHolder_);
  
@@ -4125,7 +4400,7 @@ index 10bdbe8..0267b41 100644
      this->userLabel_ = this->addTitleBarLabel([this] {
          getApp()->getWindows()->showAccountSelectPopup(
              this->userLabel_->mapToGlobal(
-@@ -317,6 +712,11 @@ void Window::updateStreamerModeIcon()
+@@ -317,6 +720,11 @@ void Window::updateStreamerModeIcon()
  void Window::themeChangedEvent()
  {
      this->updateStreamerModeIcon();

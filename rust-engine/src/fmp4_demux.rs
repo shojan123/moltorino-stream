@@ -24,8 +24,10 @@ struct TrackInfo {
     track_id: u32,
     kind: TrackKind,
     timescale: u32,
-    // Video (H.264 avcC)
+    // Video (H.264 avcC / HEVC hvcC)
+    video_codec: Option<VideoCodec>,
     nal_length_size: usize,
+    vps: Vec<Vec<u8>>,
     sps: Vec<Vec<u8>>,
     pps: Vec<Vec<u8>>,
     sent_config: bool,
@@ -46,7 +48,9 @@ impl TrackInfo {
             track_id,
             kind: TrackKind::Other,
             timescale: 90_000,
+            video_codec: None,
             nal_length_size: 4,
+            vps: Vec::new(),
             sps: Vec::new(),
             pps: Vec::new(),
             sent_config: false,
@@ -500,17 +504,31 @@ impl Fmp4Demuxer {
 
             match track.kind {
                 TrackKind::Video => {
-                    let annex_b = avcc_to_annex_b(
-                        sample_bytes,
-                        track.nal_length_size,
-                        &track.sps,
-                        &track.pps,
-                        s.is_sync || !track.sent_config,
-                    );
+                    let Some(codec) = track.video_codec else {
+                        // Unsupported video codec (e.g. AV1/VP9): skip cleanly rather than mislabeling as H.264.
+                        continue;
+                    };
+                    let annex_b = match codec {
+                        VideoCodec::H264 => avcc_to_annex_b(
+                            sample_bytes,
+                            track.nal_length_size,
+                            &track.sps,
+                            &track.pps,
+                            s.is_sync || !track.sent_config,
+                        ),
+                        VideoCodec::Hevc => hvcc_to_annex_b(
+                            sample_bytes,
+                            track.nal_length_size,
+                            &track.vps,
+                            &track.sps,
+                            &track.pps,
+                            s.is_sync || !track.sent_config,
+                        ),
+                    };
                     if !annex_b.is_empty() {
                         track.sent_config = true;
                         out.push(DemuxPacket::Video {
-                            codec: VideoCodec::H264,
+                            codec,
                             pts_us,
                             dts_us,
                             data: annex_b,
@@ -578,6 +596,67 @@ fn avcc_to_annex_b(
 
     let mut out = Vec::with_capacity(sample.len() + 64);
     if (has_idr || prepend_config_if_needed) && !has_sps {
+        for sps in sps_list {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(sps);
+        }
+        for pps in pps_list {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(pps);
+        }
+    }
+    for nal in nal_slices {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    out
+}
+
+fn hvcc_to_annex_b(
+    sample: &[u8],
+    nal_len_size: usize,
+    vps_list: &[Vec<u8>],
+    sps_list: &[Vec<u8>],
+    pps_list: &[Vec<u8>],
+    prepend_config_if_needed: bool,
+) -> Vec<u8> {
+    let nls = nal_len_size.clamp(1, 4);
+    let mut pos = 0usize;
+    let mut has_irap = false;
+    let mut has_sps = false;
+    let mut nal_slices: Vec<&[u8]> = Vec::new();
+
+    while pos + nls <= sample.len() {
+        let mut nlen = 0usize;
+        for i in 0..nls {
+            nlen = (nlen << 8) | (sample[pos + i] as usize);
+        }
+        pos += nls;
+        if nlen == 0 || pos + nlen > sample.len() {
+            break;
+        }
+        let nal = &sample[pos..pos + nlen];
+        pos += nlen;
+        // HEVC 2-byte NAL header: forbidden_zero_bit(1) | nal_unit_type(6) | nuh_layer_id(6) | tid(3)
+        let nal_type = (nal[0] >> 1) & 0x3F;
+        if (16..=21).contains(&nal_type) {
+            has_irap = true;
+        } else if nal_type == 33 {
+            has_sps = true;
+        }
+        nal_slices.push(nal);
+    }
+
+    if nal_slices.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(sample.len() + 96);
+    if (has_irap || prepend_config_if_needed) && !has_sps {
+        for vps in vps_list {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(vps);
+        }
         for sps in sps_list {
             out.extend_from_slice(&[0, 0, 0, 1]);
             out.extend_from_slice(sps);
@@ -709,11 +788,23 @@ fn parse_stsd(data: &[u8], info: &mut TrackInfo) {
     for (entry_type, entry_payload) in iter_boxes(&data[8..]) {
         match &entry_type {
             b"avc1" | b"avc3" => {
+                info.video_codec = Some(VideoCodec::H264);
                 // VisualSampleEntry fixed fields = 78 bytes after 8-byte box header
                 if entry_payload.len() > 78 {
                     for (sub_type, sub_payload) in iter_boxes(&entry_payload[78..]) {
                         if &sub_type == b"avcC" {
                             parse_avcc(sub_payload, info);
+                        }
+                    }
+                }
+            }
+            b"hvc1" | b"hev1" => {
+                info.video_codec = Some(VideoCodec::Hevc);
+                // VisualSampleEntry fixed fields = 78 bytes after 8-byte box header
+                if entry_payload.len() > 78 {
+                    for (sub_type, sub_payload) in iter_boxes(&entry_payload[78..]) {
+                        if &sub_type == b"hvcC" {
+                            parse_hvcc(sub_payload, info);
                         }
                     }
                 }
@@ -785,6 +876,47 @@ fn parse_avcc(data: &[u8], info: &mut TrackInfo) {
         }
         info.pps.push(data[pos..pos + len].to_vec());
         pos += len;
+    }
+}
+
+/// Parses ISO/IEC 14496-15 `HEVCDecoderConfigurationRecord` (`hvcC`).
+fn parse_hvcc(data: &[u8], info: &mut TrackInfo) {
+    // Fixed header is 23 bytes: bytes 0..21 config fields, byte 21 bits [1:0] = lengthSizeMinusOne,
+    // byte 22 = numOfArrays.
+    if data.len() < 23 {
+        return;
+    }
+    info.nal_length_size = ((data[21] & 0x03) as usize) + 1;
+    let num_arrays = data[22] as usize;
+    let mut pos = 23usize;
+    info.vps.clear();
+    info.sps.clear();
+    info.pps.clear();
+    for _ in 0..num_arrays {
+        if pos + 3 > data.len() {
+            return;
+        }
+        let nal_type = data[pos] & 0x3F;
+        let num_nalus = u16::from_be_bytes([data[pos + 1], data[pos + 2]]) as usize;
+        pos += 3;
+        for _ in 0..num_nalus {
+            if pos + 2 > data.len() {
+                return;
+            }
+            let len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+            pos += 2;
+            if pos + len > data.len() {
+                return;
+            }
+            let nalu = data[pos..pos + len].to_vec();
+            pos += len;
+            match nal_type {
+                32 => info.vps.push(nalu),
+                33 => info.sps.push(nalu),
+                34 => info.pps.push(nalu),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -1202,4 +1334,5 @@ mod tests {
         demux.push_bytes(&[0xFF, 0xFF, 0xFF, 0xFF, b'x', b'x', b'x', b'x'], &mut pkts);
         assert!(pkts.is_empty());
     }
+
 }

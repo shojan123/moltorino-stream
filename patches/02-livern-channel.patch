@@ -1,0 +1,509 @@
+diff --git a/src/common/Channel.cpp b/src/common/Channel.cpp
+index cbef01b..0ddc2ef 100644
+--- a/src/common/Channel.cpp
++++ b/src/common/Channel.cpp
+@@ -496,7 +496,8 @@ bool Channel::isWritable() const
+     using Type = Channel::Type;
+     auto type = this->getType();
+     return type != Type::TwitchMentions && type != Type::TwitchLive &&
+-           type != Type::TwitchAutomod && type != Type::TwitchActivity;
++           type != Type::TwitchAutomod && type != Type::TwitchActivity &&
++           this->name_ != "/livern";
+ }
+ 
+ void Channel::sendMessage(const QString &message)
+diff --git a/src/providers/twitch/TwitchIrcServer.cpp b/src/providers/twitch/TwitchIrcServer.cpp
+index 0f3355a..cb8fa94 100644
+--- a/src/providers/twitch/TwitchIrcServer.cpp
++++ b/src/providers/twitch/TwitchIrcServer.cpp
+@@ -9,6 +9,7 @@
+ #include "controllers/accounts/AccountController.hpp"
+ #include "messages/Message.hpp"
+ #include "messages/MessageBuilder.hpp"
++#include "messages/MessageElement.hpp"
+ #include "providers/bttv/BttvEmotes.hpp"
+ #include "providers/bttv/BttvLiveUpdates.hpp"
+ #include "providers/bttv/liveupdates/BttvLiveUpdateMessages.hpp"
+@@ -39,6 +40,7 @@
+ #include <pajlada/signals/signalholder.hpp>
+ #include <QCoreApplication>
+ #include <QMetaEnum>
++#include <QPointer>
+ #include <QRandomGenerator>
+ #include <QSet>
+ #include <QTimer>
+@@ -223,6 +225,7 @@ TwitchIrcServer::TwitchIrcServer()
+     : whispersChannel(new Channel("/whispers", Channel::Type::TwitchWhispers))
+     , mentionsChannel(new Channel("/mentions", Channel::Type::TwitchMentions))
+     , liveChannel(new Channel("/live", Channel::Type::TwitchLive))
++    , liveFollowingChannel(new Channel("/livern", Channel::Type::Misc))
+     , automodChannel(new Channel("/automod", Channel::Type::TwitchAutomod))
+     , watchingChannel(Channel::getEmpty(), Channel::Type::TwitchWatching)
+     , readConnectionMode_(getSettings()->twitchReadConnectionMode.getEnum())
+@@ -337,23 +340,39 @@ void TwitchIrcServer::initialize()
+         getApp()->getAccounts()->twitch.currentUserChanged, [this]() {
+             this->moderatedChannels_.clear();
+             this->moderatedChannelsToken_ = CancellationToken{};
++            this->liveFollowingToken_ = CancellationToken{};
+             this->clearAnonymousFallbacks();
+-            postToThread([this] {
+-                if (this->readConnectionMode_ ==
+-                    TwitchReadConnectionMode::Authenticated)
+-                {
+-                    this->connect();
+-                }
+-                else
+-                {
+-                    this->writeConnection_->close();
+-                    this->initializeConnection(this->writeConnection_.get(),
+-                                               ConnectionType::Write);
+-                    this->refreshModeratedChannels();
+-                }
+-            });
++            postToThread(
++                [this] {
++                    if (this->readConnectionMode_ ==
++                        TwitchReadConnectionMode::Authenticated)
++                    {
++                        this->connect();
++                    }
++                    else
++                    {
++                        this->writeConnection_->close();
++                        this->initializeConnection(this->writeConnection_.get(),
++                                                   ConnectionType::Write);
++                        this->refreshModeratedChannels();
++                    }
++                    if (this->liveFollowingActive_)
++                    {
++                        this->refreshLiveFollowing(true);
++                    }
++                },
++                this);
+         });
+ 
++    this->liveFollowingTimer_.setInterval(std::chrono::seconds(60));
++    QObject::connect(&this->liveFollowingTimer_, &QTimer::timeout, this,
++                     [this] {
++                         if (this->liveFollowingActive_)
++                         {
++                             this->refreshLiveFollowing(false);
++                         }
++                     });
++
+     this->signalHolder.managedConnect(
+         getApp()->getTwitchPubSub()->pointReward.redeemed, [this](auto &data) {
+             QString channelId = data.value("channel_id").toString();
+@@ -489,6 +508,9 @@ void TwitchIrcServer::initialize()
+ void TwitchIrcServer::aboutToQuit()
+ {
+     this->signalHolder.clear();
++    this->liveFollowingTimer_.stop();
++    this->liveFollowingToken_ = CancellationToken{};
++    this->moderatedChannelsToken_ = CancellationToken{};
+ 
+     this->clearJoinAttempts(false);
+     this->clearJoinAttempts(true);
+@@ -1297,6 +1319,24 @@ std::shared_ptr<Channel> TwitchIrcServer::getCustomChannel(
+         return this->liveChannel;
+     }
+ 
++    if (channelName == "/livern" || channelName == "/following")
++    {
++        if (!this->liveFollowingActive_)
++        {
++            this->liveFollowingActive_ = true;
++            postToThread(
++                [this] {
++                    if (!this->liveFollowingTimer_.isActive())
++                    {
++                        this->liveFollowingTimer_.start();
++                    }
++                    this->refreshLiveFollowing(true);
++                },
++                this);
++        }
++        return this->liveFollowingChannel;
++    }
++
+     if (channelName == "/automod")
+     {
+         return this->automodChannel;
+@@ -1420,9 +1460,195 @@ void TwitchIrcServer::forEachChannelAndSpecialChannels(
+     func(this->whispersChannel);
+     func(this->mentionsChannel);
+     func(this->liveChannel);
++    func(this->liveFollowingChannel);
+     func(this->automodChannel);
+ }
+ 
++void TwitchIrcServer::refreshLiveFollowing(bool force)
++{
++    assertInGuiThread();
++
++    // Cancel any in-flight /livern pagination request before starting a new one.
++    this->liveFollowingToken_ = CancellationToken{};
++
++    auto currentAccount = getApp()->getAccounts()->twitch.getCurrent();
++    if (!currentAccount || currentAccount->isAnon() ||
++        currentAccount->getUserId().isEmpty())
++    {
++        const QString anonKey = QStringLiteral("__anon__");
++        if (force || this->lastLiveFollowingKey_ != anonKey)
++        {
++            this->lastLiveFollowingKey_ = anonKey;
++            this->liveFollowingChannel->clearMessages();
++            this->liveFollowingChannel->addSystemMessage(QStringLiteral(
++                "Log in to a Twitch account to see followed live streams."));
++        }
++        return;
++    }
++
++    const QString expectedUserId = currentAccount->getUserId();
++    QPointer<TwitchIrcServer> self(this);
++    CancellationToken token{false};
++    this->liveFollowingToken_ = token;
++
++    getHelix()->fetchFollowedStreams(
++        expectedUserId,
++        [self, expectedUserId, force](const std::vector<HelixStream> &streams) {
++            if (!self)
++            {
++                return;
++            }
++            postToThread(
++                [self, expectedUserId, force, streams] {
++                    if (!self || isAppAboutToQuit())
++                    {
++                        return;
++                    }
++                    auto active = getApp()->getAccounts()->twitch.getCurrent();
++                    if (!active || active->getUserId() != expectedUserId)
++                    {
++                        return;
++                    }
++
++                    QString key;
++                    key.reserve(static_cast<qsizetype>(streams.size()) * 48);
++                    for (const auto &s : streams)
++                    {
++                        key.append(s.userId);
++                        key.append(u'|');
++                        key.append(s.gameName);
++                        key.append(u'|');
++                        key.append(s.title);
++                        key.append(u'\n');
++                    }
++                    if (!force && key == self->lastLiveFollowingKey_)
++                    {
++                        return;
++                    }
++                    self->lastLiveFollowingKey_ = key;
++
++                    self->liveFollowingChannel->clearMessages();
++                    if (streams.empty())
++                    {
++                        self->liveFollowingChannel->addSystemMessage(
++                            QStringLiteral(
++                                "No followed channels are live right now."));
++                        return;
++                    }
++
++                    self->liveFollowingChannel->addSystemMessage(
++                        QStringLiteral("Followed channels live right now (%1):")
++                            .arg(streams.size()));
++
++                    const auto nameMode =
++                        getSettings()->usernameDisplayMode.getEnum();
++                    const bool showTitle =
++                        getSettings()->showTitleInLiveMessage.getValue();
++
++                    for (const auto &s : streams)
++                    {
++                        HelixMinimalUser u;
++                        u.id = s.userId;
++                        u.login = s.userLogin;
++                        u.displayName = s.userName;
++                        const auto channelName = u.formatted(nameMode);
++
++                        MessageBuilder builder;
++                        builder.emplace<TimestampElement>();
++                        builder.emplace<MentionElement>(
++                            channelName, s.userLogin, MessageColor::Text,
++                            MessageColor::Text, MessageElementFlag::Username);
++
++                        const QString viewers =
++                            s.viewerCount >= 1000
++                                ? QStringLiteral("%1k").arg(
++                                      static_cast<double>(s.viewerCount) /
++                                          1000.0,
++                                      0, 'f', 1)
++                                : QString::number(s.viewerCount);
++
++                        QString meta;
++                        if (!s.gameName.isEmpty())
++                        {
++                            meta = QStringLiteral("is live (%1, %2)")
++                                       .arg(s.gameName, viewers);
++                        }
++                        else
++                        {
++                            meta = QStringLiteral("is live (%1)").arg(viewers);
++                        }
++
++                        QString plainText;
++                        if (showTitle && !s.title.isEmpty())
++                        {
++                            builder.emplace<TextElement>(
++                                meta + QStringLiteral(":"),
++                                MessageElementFlag::Text, MessageColor::Text);
++                            builder.emplace<TextElement>(
++                                s.title, MessageElementFlag::Text,
++                                MessageColor::Text);
++                            plainText = QStringLiteral("%1 %2: %3")
++                                            .arg(channelName, meta, s.title);
++                        }
++                        else
++                        {
++                            builder.emplace<TextElement>(
++                                meta, MessageElementFlag::Text,
++                                MessageColor::Text);
++                            plainText =
++                                QStringLiteral("%1 %2").arg(channelName, meta);
++                        }
++
++                        builder.message().messageText = plainText;
++                        builder.message().searchText = plainText;
++                        builder.message().id = s.userId;
++                        builder.message().flags.set(MessageFlag::System);
++                        builder.message().flags.set(
++                            MessageFlag::DoNotTriggerNotification);
++
++                        self->liveFollowingChannel->addMessage(
++                            builder.release(), MessageContext::Original);
++                    }
++                },
++                self.data());
++        },
++        [self, expectedUserId] {
++            if (!self)
++            {
++                return;
++            }
++            postToThread(
++                [self, expectedUserId] {
++                    if (!self || isAppAboutToQuit() ||
++                        !self->lastLiveFollowingKey_.isEmpty())
++                    {
++                        return;
++                    }
++                    auto active = getApp()->getAccounts()->twitch.getCurrent();
++                    if (!active || active->getUserId() != expectedUserId)
++                    {
++                        return;
++                    }
++                    // Retry once after 3s in case Helix OAuth finished initializing right after startup
++                    QTimer::singleShot(3000, self.data(), [self, expectedUserId] {
++                        if (!self || isAppAboutToQuit() ||
++                            !self->liveFollowingActive_ ||
++                            !self->lastLiveFollowingKey_.isEmpty())
++                        {
++                            return;
++                        }
++                        auto cur = getApp()->getAccounts()->twitch.getCurrent();
++                        if (cur && cur->getUserId() == expectedUserId)
++                        {
++                            self->refreshLiveFollowing(true);
++                        }
++                    });
++                },
++                self.data());
++        },
++        std::move(token));
++}
++
+ std::shared_ptr<Channel> TwitchIrcServer::getChannelOrEmptyByID(
+     const QString &channelId)
+ {
+diff --git a/src/providers/twitch/TwitchIrcServer.hpp b/src/providers/twitch/TwitchIrcServer.hpp
+index 9843877..87a6339 100644
+--- a/src/providers/twitch/TwitchIrcServer.hpp
++++ b/src/providers/twitch/TwitchIrcServer.hpp
+@@ -115,6 +115,7 @@ public:
+     void initialize();
+ 
+     void aboutToQuit();
++    void refreshLiveFollowing(bool force = false);
+ 
+     void forEachChannelAndSpecialChannels(
+         std::function<void(ChannelPtr)> func) override;
+@@ -170,6 +171,7 @@ private:
+     const ChannelPtr whispersChannel;
+     const ChannelPtr mentionsChannel;
+     const ChannelPtr liveChannel;
++    const ChannelPtr liveFollowingChannel;
+     const ChannelPtr automodChannel;
+     IndirectChannel watchingChannel;
+ 
+@@ -258,6 +260,7 @@ private:
+     QSet<IrcConnection *> startedAnonymousReadConnections_;
+     QSet</* login */ QString> moderatedChannels_;
+     ScopedCancellationToken moderatedChannelsToken_;
++    ScopedCancellationToken liveFollowingToken_;
+ 
+     QObjectPtr<RatelimitBucket> joinBucket_;
+     QHash<QString, PendingJoin> joinAttempts_;
+@@ -267,6 +270,9 @@ private:
+     QTimer anonymousJoinRetryTimer_;
+ 
+     QTimer reconnectTimer_;
++    QTimer liveFollowingTimer_;
++    bool liveFollowingActive_ = false;
++    QString lastLiveFollowingKey_;
+     int falloffCounter_ = 1;
+ 
+     std::mutex connectionMutex_;
+diff --git a/src/providers/twitch/api/Helix.cpp b/src/providers/twitch/api/Helix.cpp
+index b9d4d4c..2be7926 100644
+--- a/src/providers/twitch/api/Helix.cpp
++++ b/src/providers/twitch/api/Helix.cpp
+@@ -3401,6 +3401,86 @@ void Helix::getFollowedChannel(
+         .execute();
+ }
+ 
++void Helix::fetchFollowedStreams(
++    QString userId, ResultCallback<std::vector<HelixStream>> successCallback,
++    HelixFailureCallback failureCallback, CancellationToken &&token)
++{
++    auto acc = std::make_shared<std::vector<HelixStream>>();
++    auto sharedToken = std::make_shared<CancellationToken>(std::move(token));
++    auto fetchPage = std::make_shared<std::function<void(QString, int)>>();
++    std::weak_ptr<std::function<void(QString, int)>> weakFetch = fetchPage;
++    *fetchPage = [this, userId = std::move(userId), acc, sharedToken,
++                  successCallback = std::move(successCallback),
++                  failureCallback = std::move(failureCallback),
++                  weakFetch](QString cursor, int page) {
++        if (sharedToken->isCancelled())
++        {
++            return;
++        }
++        QUrlQuery urlQuery;
++        urlQuery.addQueryItem("user_id", userId);
++        urlQuery.addQueryItem("first", "100");
++        if (!cursor.isEmpty())
++        {
++            urlQuery.addQueryItem("after", cursor);
++        }
++
++        // Hold fetchPage alive ONLY for the duration of this active HTTP request (breaks self-cycle!)
++        auto keepAlive = weakFetch.lock();
++        this->makeGet("streams/followed", urlQuery)
++            .onSuccess([acc, sharedToken, successCallback, failureCallback,
++                        keepAlive, page](auto result) {
++                if (sharedToken->isCancelled())
++                {
++                    return;
++                }
++                auto root = result.parseJson();
++                auto data = root.value("data");
++                if (!data.isArray())
++                {
++                    if (failureCallback)
++                    {
++                        failureCallback();
++                    }
++                    return;
++                }
++
++                for (const auto &jsonStream : data.toArray())
++                {
++                    acc->emplace_back(jsonStream.toObject());
++                }
++
++                const auto nextCursor = root.value("pagination")
++                                            .toObject()
++                                            .value("cursor")
++                                            .toString();
++                if (!nextCursor.isEmpty() && page < 5 && keepAlive)
++                {
++                    (*keepAlive)(nextCursor, page + 1);
++                    return;
++                }
++
++                if (successCallback)
++                {
++                    successCallback(*acc);
++                }
++            })
++            .onError([sharedToken, failureCallback](auto) {
++                if (sharedToken->isCancelled())
++                {
++                    return;
++                }
++                if (failureCallback)
++                {
++                    failureCallback();
++                }
++            })
++            .execute();
++    };
++
++    (*fetchPage)(QString(), 0);
++}
++
+ void Helix::createPoll(QString broadcasterID, QString title,
+                        QStringList choices, const std::chrono::seconds duration,
+                        const int pointsPerVote,
+diff --git a/src/providers/twitch/api/Helix.hpp b/src/providers/twitch/api/Helix.hpp
+index 793e575..b9405e0 100644
+--- a/src/providers/twitch/api/Helix.hpp
++++ b/src/providers/twitch/api/Helix.hpp
+@@ -9,6 +9,7 @@
+ #include "providers/twitch/api/HelixEnums.hpp"
+ #include "providers/twitch/eventsub/SubscriptionRequest.hpp"
+ #include "providers/twitch/TwitchEmotes.hpp"
++#include "util/CancellationToken.hpp"
+ #include "util/Helpers.hpp"
+ #include "util/QStringHash.hpp"
+ 
+@@ -33,8 +34,6 @@ using HelixFailureCallback = std::function<void()>;
+ template <typename... T>
+ using ResultCallback = std::function<void(T...)>;
+ 
+-class CancellationToken;
+-
+ enum UsernameDisplayMode : int;
+ 
+ struct HelixMinimalUser {
+@@ -1050,6 +1049,19 @@ public:
+         ResultCallback<std::optional<HelixFollowedChannel>> successCallback,
+         FailureCallback<QString> failureCallback) = 0;
+ 
++    virtual void fetchFollowedStreams(
++        QString userId, ResultCallback<std::vector<HelixStream>> successCallback,
++        HelixFailureCallback failureCallback,
++        CancellationToken &&token = CancellationToken{false})
++    {
++        (void)userId;
++        (void)successCallback;
++        if (!token.isCancelled() && failureCallback)
++        {
++            failureCallback();
++        }
++    }
++
+     virtual void createPoll(QString broadcasterID, QString title,
+                             QStringList choices, std::chrono::seconds duration,
+                             int pointsPerVote, ResultCallback<> successCallback,
+@@ -1413,6 +1425,11 @@ public:
+         ResultCallback<std::optional<HelixFollowedChannel>> successCallback,
+         FailureCallback<QString> failureCallback) final;
+ 
++    void fetchFollowedStreams(
++        QString userId, ResultCallback<std::vector<HelixStream>> successCallback,
++        HelixFailureCallback failureCallback,
++        CancellationToken &&token = CancellationToken{false}) final;
++
+     void createPoll(QString broadcasterID, QString title, QStringList choices,
+                     std::chrono::seconds duration, int pointsPerVote,
+                     ResultCallback<> successCallback,

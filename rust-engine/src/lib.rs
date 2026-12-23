@@ -7,12 +7,15 @@ mod timeutil;
 mod ts_demux;
 mod twitch;
 
+use http::CancelToken;
 use native_player::NativePlayer;
 use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use twitch::{spawn_stream_worker, BackendMode, SeekHub, StreamPipe, StreamTarget};
+use twitch::{
+    spawn_stream_worker, BackendMode, SeekHub, StreamPipe, StreamTarget, StreamWorkerHandle,
+};
 use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
 #[cfg(test)]
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -61,6 +64,8 @@ pub struct MoltoPlayer {
     stop: Arc<AtomicBool>,
     seg_cancel: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
+    cancel: Arc<CancelToken>,
+    worker: Option<StreamWorkerHandle>,
     desired_quality: String,
     backend: i32,
     paused: bool,
@@ -68,6 +73,7 @@ pub struct MoltoPlayer {
     catching_up: bool,
     desync_ticks: u32,
     last_resync_at: Option<Instant>,
+    last_soft_resync_at: Option<Instant>,
 }
 
 fn cstr_to_str(ptr: *const c_char) -> String {
@@ -133,6 +139,7 @@ pub extern "C" fn molto_player_create(
     let stop = Arc::new(AtomicBool::new(false));
     let seg_cancel = Arc::new(AtomicBool::new(false));
     let paused_flag = Arc::new(AtomicBool::new(false));
+    let cancel = CancelToken::new();
     let mode = if backend == 1 {
         BackendMode::StreamlinkLowLatency
     } else {
@@ -142,7 +149,7 @@ pub extern "C" fn molto_player_create(
     let Ok(mut player) = NativePlayer::new(hwnd as isize, volume, muted != 0, hwdec != 0) else {
         return std::ptr::null_mut();
     };
-    spawn_stream_worker(
+    let worker = spawn_stream_worker(
         target.clone(),
         q.clone(),
         mode,
@@ -151,6 +158,7 @@ pub extern "C" fn molto_player_create(
         stop.clone(),
         seg_cancel.clone(),
         paused_flag.clone(),
+        cancel.clone(),
     );
     player.load_pipe(pipe.clone());
 
@@ -164,6 +172,8 @@ pub extern "C" fn molto_player_create(
         stop,
         seg_cancel,
         paused_flag,
+        cancel,
+        worker: Some(worker),
         desired_quality: q,
         backend,
         paused: false,
@@ -171,6 +181,7 @@ pub extern "C" fn molto_player_create(
         catching_up: false,
         desync_ticks: 0,
         last_resync_at: None,
+        last_soft_resync_at: None,
     }))
 }
 
@@ -182,8 +193,12 @@ pub extern "C" fn molto_player_destroy(p: *mut MoltoPlayer) {
     let mut mp = unsafe { Box::from_raw(p) };
     mp.stop.store(true, Ordering::SeqCst);
     mp.seg_cancel.store(true, Ordering::SeqCst);
+    mp.cancel.cancel();
     mp.hub.shutdown();
     mp.pipe.close();
+    if let Some(mut w) = mp.worker.take() {
+        let _ = w.stop_and_join(Duration::from_millis(250));
+    }
     mp.player.stop();
     drop(mp);
     if ACTIVE_PLAYERS.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -225,9 +240,8 @@ pub extern "C" fn molto_player_set_paused(p: *mut MoltoPlayer, paused: i32) {
             let is_vod = mp.pipe.is_vod.load(Ordering::Relaxed) || mp.hub.is_vod();
             let is_behind_live = mp.hub.is_behind_live();
             if long_pause && !is_vod && !is_behind_live {
-                let q = mp.desired_quality.clone();
-                let b = mp.backend;
-                reload_internal(mp, q, b, 0);
+                // Snap back to live edge in-place without wiping the Live DVR rewind buffer!
+                let _ = seek_live_internal(mp);
             } else {
                 mp.player.set_paused(false);
             }
@@ -381,6 +395,7 @@ fn seek_to_ms_internal(mp: &mut MoltoPlayer, target_ms: u64) -> bool {
         if !ok {
             return false;
         }
+        mp.cancel.cancel_io();
         mp.player.load_pipe(new_pipe);
         true
     } else {
@@ -490,14 +505,19 @@ fn reload_internal(
 ) {
     mp.stop.store(true, Ordering::SeqCst);
     mp.seg_cancel.store(true, Ordering::SeqCst);
+    mp.cancel.cancel();
     mp.hub.shutdown();
     mp.pipe.close();
+    if let Some(mut old_worker) = mp.worker.take() {
+        let _ = old_worker.stop_and_join(Duration::from_millis(250));
+    }
 
     let new_pipe = StreamPipe::new();
     let new_hub = SeekHub::new(new_pipe.clone(), initial_vod_seek_ms);
     let new_stop = Arc::new(AtomicBool::new(false));
     let new_seg_cancel = Arc::new(AtomicBool::new(false));
     let new_paused = Arc::new(AtomicBool::new(false));
+    let new_cancel = CancelToken::new();
     let mode = if backend == 1 {
         BackendMode::StreamlinkLowLatency
     } else {
@@ -511,12 +531,13 @@ fn reload_internal(
     mp.stop = new_stop.clone();
     mp.seg_cancel = new_seg_cancel.clone();
     mp.paused_flag = new_paused.clone();
+    mp.cancel = new_cancel.clone();
     mp.paused = false;
     mp.pause_started_at = None;
     mp.catching_up = false;
     mp.desync_ticks = 0;
 
-    spawn_stream_worker(
+    let worker = spawn_stream_worker(
         mp.target.clone(),
         new_quality,
         mode,
@@ -525,7 +546,9 @@ fn reload_internal(
         new_stop,
         new_seg_cancel,
         new_paused,
+        new_cancel,
     );
+    mp.worker = Some(worker);
     mp.player.set_paused(false);
     mp.player.set_speed(1.0);
     mp.player.load_pipe(new_pipe);
@@ -549,9 +572,9 @@ pub extern "C" fn molto_player_tick(
     let is_behind_live = mp.hub.is_behind_live();
     let skip_live_resync = is_vod || is_behind_live;
 
-    // Auto-resync on PTS discontinuity (ad break / dropped chunk) or sustained A/V drift (>0.85s for 3s)
-    // Never auto-resync while paused by user, on VOD playback, when rewound in Live DVR, or within 15s cooldown.
-    if !mp.paused && !skip_live_resync {
+    // Auto-resync on PTS discontinuity (ad break / dropped chunk / playlist rotation) or sustained A/V drift (>0.85s for 3s).
+    // Preserves the Live DVR ring buffer by preferring in-place live-pipe swap or in-place DVR re-seek.
+    if !mp.paused && !is_vod {
         let avsync = mp.player.get_avsync().abs();
         if h > 0 && !is_buffering && avsync > 0.85 {
             mp.desync_ticks += 1;
@@ -562,14 +585,43 @@ pub extern "C" fn molto_player_tick(
             .last_resync_at
             .map(|t| t.elapsed() >= Duration::from_secs(15))
             .unwrap_or(true);
-        let needs_gap_resync = mp.pipe.needs_resync.swap(false, Ordering::SeqCst);
-        if needs_gap_resync || (mp.desync_ticks >= 6 && cooldown_ok) {
-            mp.last_resync_at = Some(Instant::now());
-            let q = mp.desired_quality.clone();
-            let b = mp.backend;
-            reload_internal(mp, q, b, 0);
+        let soft_cooldown_ok = mp
+            .last_soft_resync_at
+            .map(|t| t.elapsed() >= Duration::from_secs(4))
+            .unwrap_or(true);
+
+        if !is_behind_live {
+            let needs_gap_resync = mp.pipe.needs_resync.swap(false, Ordering::SeqCst);
+            if needs_gap_resync && soft_cooldown_ok {
+                // In-place live-pipe swap: resets demuxer/decoders without re-running GQL/Usher
+                // or wiping the Live DVR ring buffer.
+                mp.last_soft_resync_at = Some(Instant::now());
+                let _ = seek_live_internal(mp);
+            } else if mp.desync_ticks >= 6 && cooldown_ok {
+                mp.last_resync_at = Some(Instant::now());
+                if soft_cooldown_ok {
+                    mp.last_soft_resync_at = Some(Instant::now());
+                    let _ = seek_live_internal(mp);
+                } else {
+                    let q = mp.desired_quality.clone();
+                    let b = mp.backend;
+                    reload_internal(mp, q, b, 0);
+                }
+            }
+        } else {
+            mp.pipe.needs_resync.store(false, Ordering::SeqCst);
+            if mp.desync_ticks >= 6 && cooldown_ok {
+                // DVR playback crossed a PTS discontinuity (e.g. Twitch ad or edge rotation):
+                // re-seek DVR in place at current position to reset demuxer/decoders cleanly!
+                mp.last_resync_at = Some(Instant::now());
+                let cur_pos = mp
+                    .hub
+                    .timeline(mp.player.get_playback_elapsed_ms())
+                    .position_ms;
+                let _ = seek_to_ms_internal(mp, cur_pos);
+            }
         }
-    } else if skip_live_resync {
+    } else if is_vod {
         mp.desync_ticks = 0;
         mp.pipe.needs_resync.store(false, Ordering::SeqCst);
     }
@@ -588,12 +640,13 @@ pub extern "C" fn molto_player_tick(
     }
 
     if let Some(t) = unsafe { out.as_mut() } {
-        let status = mp
+        let pipe_status = mp
             .pipe
             .status
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let status = mp.player.get_decoder_status().unwrap_or(pipe_status);
         let quality = mp
             .pipe
             .active_quality
@@ -640,9 +693,10 @@ mod tests {
         let mpv_mod = unsafe { GetModuleHandleW(w!("libmpv-2.dll")) };
         assert!(mpv_mod.is_err(), "libmpv-2.dll must NOT be loaded during native init");
 
-        // Full C-ABI lifecycle with 2 concurrent native Twitch players (offscreen hwnd=0):
-        let ch1 = CString::new("twitch").unwrap();
-        let ch2 = CString::new("monstercat").unwrap();
+        // Full offline C-ABI lifecycle with 2 concurrent native players (offscreen hwnd=0,
+        // local loopback URLs so this test NEVER hits live gql.twitch.tv over the internet):
+        let ch1 = CString::new("http://127.0.0.1:1/offline_test_1.m3u8").unwrap();
+        let ch2 = CString::new("http://127.0.0.1:1/offline_test_2.m3u8").unwrap();
         let q = CString::new("best").unwrap();
         let p1 = molto_player_create(0, ch1.as_ptr(), q.as_ptr(), 35.0, 0, 1, 0);
         let p2 = molto_player_create(0, ch2.as_ptr(), q.as_ptr(), 35.0, 1, 1, 0);
@@ -652,8 +706,11 @@ mod tests {
 
         molto_player_set_volume(p1, 50.0);
         molto_player_set_mute(p2, 0);
+        molto_player_set_hwdec(p1, 0);
+        molto_player_set_hwdec(p1, 1);
         molto_player_set_brightness(p1, 1.1);
         molto_player_set_hwnd(p1, 0);
+        assert_eq!(molto_player_get_avsync(p1), 0.0);
         let mut tel = MoltoTelemetry {
             width: 0,
             height: 0,
@@ -674,7 +731,7 @@ mod tests {
         let mpv_mod_after = unsafe { GetModuleHandleW(w!("libmpv-2.dll")) };
         assert!(
             mpv_mod_after.is_err(),
-            "libmpv-2.dll must remain unloaded after native Twitch playback"
+            "libmpv-2.dll must remain unloaded after native playback"
         );
     }
 
